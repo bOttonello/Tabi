@@ -1,4 +1,4 @@
-package com.tabi.model;
+package com.tabi.order;
 
 public enum OrderType {
     INDOOR,

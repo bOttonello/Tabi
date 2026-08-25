@@ -1,37 +1,65 @@
 # Tabi Restaurante
 
-Prototipo de operacion para restaurantes con backend Java y frontend React.
+Tabi centraliza la operacion entre gerente, meseros y cocina. El backend usa Spring Boot, PostgreSQL, Flyway y sesiones persistidas en base de datos; el frontend React se sirve desde la misma aplicacion.
 
-## Ejecutar
+## Ejecutar para desarrollo
+
+El perfil `dev` usa una base H2 persistente en `out/dev`, por lo que el menu y los pedidos sobreviven los reinicios sin requerir instalaciones adicionales.
+
+```powershell
+.\run.cmd
+```
+
+Abrir `http://localhost:8080`.
+
+El script de PowerShell sigue disponible como alternativa:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\run.ps1
 ```
 
-Luego abrir:
+## Ejecutar con PostgreSQL
 
-```text
-http://localhost:8080
+La configuracion principal espera PostgreSQL en `localhost:5432` con base, usuario y contrasena `tabi`. Si Docker esta disponible:
+
+```powershell
+docker compose up -d postgres
+powershell -ExecutionPolicy Bypass -File .\scripts\run-postgres.ps1
 ```
 
-## Usuarios de prueba
+La conexion puede configurarse con estas variables:
 
-La contrasena de todos es `1234`.
+```text
+DB_URL=jdbc:postgresql://localhost:5432/tabi
+DB_USER=tabi
+DB_PASSWORD=tabi
+SECURE_COOKIE=false
+TABI_BOOTSTRAP_PASSWORD=1234
+```
 
-- `gerente`: crea categorias, productos, precios e ingredientes con medidas.
-- `mesero`: inicia pedidos indoor o take away y los envia a cocina.
-- `cocinero`: recibe pedidos en tiempo real, navega platos tipo swipe y finaliza pedidos.
+En produccion se deben usar secretos propios, HTTPS y `SECURE_COOKIE=true`.
 
-## Flujo de prueba
+## Usuarios iniciales
 
-1. Ingresar como `gerente` y crear una categoria, por ejemplo `Pastas`.
-2. Agregar un producto con precio e ingredientes medidos, por ejemplo `Carbonara`.
-3. Salir e ingresar como `mesero`.
-4. Crear un pedido indoor o take away. Los IDs diarios quedan como `InDoor 1`, `Take Away 2 Marcelo`, `InDoor 3`.
-5. Salir e ingresar como `cocinero` para ver los pedidos pendientes.
+Los usuarios se crean una sola vez al iniciar una base nueva. Sus contrasenas se almacenan con BCrypt.
 
-## Notas tecnicas
+- `gerente`: administra categorias y productos.
+- `mesero`: crea pedidos.
+- `cocinero`: finaliza pedidos.
 
-- El backend usa `HttpServer` del JDK y mantiene datos en memoria para este prototipo.
-- Cocina recibe actualizaciones por Server-Sent Events, evitando polling.
-- El frontend usa React servido como archivos estaticos. Para evitar `npm`, React se carga por CDN en `frontend/index.html`.
+La contrasena inicial es `1234` y se puede cambiar con `TABI_BOOTSTRAP_PASSWORD` antes del primer inicio.
+
+## Seguridad
+
+- La sesion se guarda en la base y se entrega mediante una cookie `HttpOnly`.
+- El servidor valida el rol en cada endpoint; ocultar controles en React no concede permisos.
+- Las escrituras requieren token CSRF.
+- Los datos de menu, pedidos y eventos quedan asociados al restaurante y al usuario responsable.
+
+## Verificacion
+
+```powershell
+mvn test
+```
+
+Las pruebas cubren login, hash de contrasena, sesiones persistidas, CSRF, autorizacion por rol y persistencia de pedidos con su receta historica.

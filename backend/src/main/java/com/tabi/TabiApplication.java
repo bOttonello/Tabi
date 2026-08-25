@@ -1,17 +1,13 @@
 package com.tabi;
 
-import com.tabi.http.ApiServer;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
-import java.nio.file.Path;
-
+@EnableScheduling
+@SpringBootApplication
 public class TabiApplication {
-    public static void main(String[] args) throws Exception {
-        int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
-        Path staticRoot = Path.of("frontend").toAbsolutePath().normalize();
-
-        ApiServer server = new ApiServer(staticRoot);
-        server.start(port);
-
-        System.out.println("Tabi running at http://localhost:" + port);
+    public static void main(String[] args) {
+        SpringApplication.run(TabiApplication.class, args);
     }
 }

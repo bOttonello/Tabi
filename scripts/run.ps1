@@ -1,11 +1,13 @@
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-& (Join-Path $PSScriptRoot "compile.ps1")
 
 Push-Location $root
 try {
-    java -cp "out/classes" com.tabi.TabiApplication
+    & mvn "spring-boot:run" "-Dspring-boot.run.profiles=dev"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tabi finalizo con codigo $LASTEXITCODE"
+    }
 }
 finally {
     Pop-Location

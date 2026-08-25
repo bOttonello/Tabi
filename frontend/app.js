@@ -4,6 +4,8 @@
 
   const emptyMenu = { categories: [] };
   const emptyOrders = { orders: [] };
+  let csrfToken = "";
+  let csrfHeaderName = "X-XSRF-TOKEN";
 
   function money(value) {
     return new Intl.NumberFormat("es-AR", {
@@ -13,41 +15,87 @@
     }).format(Number(value || 0));
   }
 
-  async function api(path, options) {
+  async function ensureCsrf(force = false) {
+    if (csrfToken && !force) return csrfToken;
+    const response = await fetch("/api/csrf", { credentials: "same-origin" });
+    if (!response.ok) throw new Error("No se pudo iniciar la sesion segura");
+    const data = await response.json();
+    csrfToken = data.token;
+    csrfHeaderName = data.headerName;
+    return csrfToken;
+  }
+
+  async function api(path, options = {}) {
+    const method = options.method || "GET";
+    const headers = {};
+    let body;
+
+    if (method !== "GET" && method !== "HEAD") {
+      headers[csrfHeaderName] = await ensureCsrf();
+    }
+    if (options.form) {
+      headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+      body = new URLSearchParams(options.form).toString();
+    } else if (options.body) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(options.body);
+    }
+
     const response = await fetch(path, {
-      method: options?.method || "GET",
-      headers: { "Content-Type": "application/json" },
-      body: options?.body ? JSON.stringify(options.body) : undefined,
+      method,
+      headers,
+      body,
+      credentials: "same-origin",
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
-      throw new Error(data?.error || "Error de servidor");
+      const error = new Error(data?.error || "Error de servidor");
+      error.status = response.status;
+      throw error;
     }
     return data;
   }
 
   function App() {
-    const [session, setSession] = useState(() => {
-      const stored = localStorage.getItem("tabi-session");
-      return stored ? JSON.parse(stored) : null;
-    });
+    const [session, setSession] = useState(undefined);
     const [menu, setMenu] = useState(emptyMenu);
     const [orders, setOrders] = useState(emptyOrders);
     const [toast, setToast] = useState("");
     const [notificationTick, setNotificationTick] = useState(0);
 
     useEffect(() => {
-      refreshMenu();
-      refreshOrders();
+      async function restoreSession() {
+        try {
+          await ensureCsrf();
+          setSession(await api("/api/session"));
+        } catch (error) {
+          if (error.status === 401) {
+            setSession(null);
+            return;
+          }
+          setToast(error.message);
+          setSession(null);
+        }
+      }
+      restoreSession();
     }, []);
 
     useEffect(() => {
+      if (!session) return;
+      Promise.all([refreshMenu(), refreshOrders()]).catch((error) => {
+        if (error.status === 401) {
+          setSession(null);
+          return;
+        }
+        setToast(error.message);
+      });
+
       const events = new EventSource("/api/events");
       events.addEventListener("menu", (event) => setMenu(JSON.parse(event.data)));
       events.addEventListener("orders", (event) => setOrders(JSON.parse(event.data)));
       events.addEventListener("notification", () => setNotificationTick((tick) => tick + 1));
       return () => events.close();
-    }, []);
+    }, [session]);
 
     useEffect(() => {
       if (!toast) return;
@@ -65,12 +113,25 @@
 
     function saveSession(nextSession) {
       setSession(nextSession);
-      localStorage.setItem("tabi-session", JSON.stringify(nextSession));
     }
 
-    function logout() {
-      localStorage.removeItem("tabi-session");
-      setSession(null);
+    async function logout() {
+      try {
+        await api("/api/logout", { method: "POST" });
+      } finally {
+        csrfToken = "";
+        setSession(null);
+        setMenu(emptyMenu);
+        setOrders(emptyOrders);
+      }
+    }
+
+    if (session === undefined) {
+      return h(
+        "main",
+        { className: "login-screen" },
+        h("div", { className: "login-panel" }, h("div", { className: "brand" }, h("span", { className: "brand-mark" }, "T"), h("span", null, "Tabi")), h("p", null, "Iniciando sesion segura..."))
+      );
     }
 
     if (!session) {
@@ -104,8 +165,9 @@
       try {
         const session = await api("/api/login", {
           method: "POST",
-          body: { username, password },
+          form: { username, password },
         });
+        await ensureCsrf(true);
         onLogin(session);
       } catch (err) {
         setError(err.message);

@@ -1,4 +1,4 @@
-package com.tabi.model;
+package com.tabi.auth;
 
 public enum UserRole {
     MANAGER("Gerente"),
