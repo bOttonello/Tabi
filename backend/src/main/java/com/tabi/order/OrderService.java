@@ -1,5 +1,6 @@
 package com.tabi.order;
 
+import com.tabi.common.ConflictException;
 import com.tabi.common.ResourceNotFoundException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -21,6 +22,11 @@ import java.util.Map;
 
 @Service
 public class OrderService {
+    private static final int MAX_ORDER_ITEMS = 100;
+    private static final int MAX_TABLE_LENGTH = 40;
+    private static final int MAX_ORDER_NOTES_LENGTH = 1000;
+    private static final int MAX_ITEM_NOTES_LENGTH = 500;
+
     private final NamedParameterJdbcTemplate jdbc;
     private final boolean postgres;
     private final Object localSequenceLock = new Object();
@@ -31,103 +37,191 @@ public class OrderService {
     }
 
     @Transactional
-    public Map<String, Object> createOrder(Long restaurantId, Long userId, CreateOrderRequest request) {
-        if (request == null || request.type() == null) {
-            throw new IllegalArgumentException("Selecciona tipo de pedido");
-        }
-        if (request.items() == null || request.items().isEmpty()) {
-            throw new IllegalArgumentException("El pedido necesita al menos un producto");
-        }
-
-        String customerName = request.customerName() == null ? "" : request.customerName().trim();
-        if (request.type() == OrderType.TAKE_AWAY && customerName.isBlank()) {
-            throw new IllegalArgumentException("El take away necesita nombre de quien retira");
-        }
-
+    public Map<String, Object> createOrder(Long restaurantId, Long userId, SaveOrderRequest request) {
+        ValidatedOrder order = validate(request);
         LocalDate serviceDate = currentServiceDate(restaurantId);
         int dailyNumber = nextDailyNumber(restaurantId, serviceDate);
-        String label = request.type() == OrderType.INDOOR
-                ? "InDoor " + dailyNumber
-                : "Take Away " + dailyNumber + " " + customerName;
+        String label = buildLabel(order.type(), dailyNumber, order.customerName(), order.tableNumber());
 
-        Long orderId = insertOrder(restaurantId, userId, serviceDate, dailyNumber, label, request.type(), customerName);
-        int itemPosition = 0;
-        for (OrderLineRequest line : request.items()) {
-            if (line.productId() == null || line.quantity() == null || line.quantity() <= 0) {
-                throw new IllegalArgumentException("La cantidad pedida debe ser mayor a cero");
-            }
-            ProductSnapshot product = loadProduct(restaurantId, line.productId());
-            Long orderItemId = insertOrderItem(orderId, product, line.quantity(), itemPosition++);
-            copyIngredients(product.id(), orderItemId);
-        }
+        Long orderId = insertOrder(restaurantId, userId, serviceDate, dailyNumber, label, order);
+        insertOrderItems(restaurantId, orderId, order.items());
         return snapshot(restaurantId);
     }
 
     @Transactional
-    public Map<String, Object> completeOrder(Long restaurantId, Long userId, Long orderId) {
-        int updated = jdbc.update(
+    public Map<String, Object> updateOrder(
+            Long restaurantId,
+            Long userId,
+            Long orderId,
+            SaveOrderRequest request
+    ) {
+        ValidatedOrder order = validate(request);
+        LockedOrder lockedOrder = lockOrder(restaurantId, orderId);
+        requireEditable(lockedOrder.status());
+
+        String label = buildLabel(
+                order.type(),
+                lockedOrder.dailyNumber(),
+                order.customerName(),
+                order.tableNumber()
+        );
+        jdbc.update(
                 """
                 UPDATE restaurant_orders
-                SET status = 'COMPLETED', completed_by = :userId, completed_at = CURRENT_TIMESTAMP
-                WHERE id = :orderId AND restaurant_id = :restaurantId AND status = 'OPEN'
+                SET label = :label,
+                    order_type = :orderType,
+                    customer_name = :customerName,
+                    table_number = :tableNumber,
+                    notes = :notes,
+                    updated_by = :updatedBy,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :orderId AND restaurant_id = :restaurantId
+                """,
+                new MapSqlParameterSource()
+                        .addValue("label", label)
+                        .addValue("orderType", order.type().name())
+                        .addValue("customerName", order.customerName())
+                        .addValue("tableNumber", order.tableNumber())
+                        .addValue("notes", order.notes())
+                        .addValue("updatedBy", userId)
+                        .addValue("orderId", orderId)
+                        .addValue("restaurantId", restaurantId)
+        );
+
+        jdbc.update("DELETE FROM order_items WHERE order_id = :orderId", new MapSqlParameterSource("orderId", orderId));
+        insertOrderItems(restaurantId, orderId, order.items());
+        return snapshot(restaurantId);
+    }
+
+    @Transactional
+    public Map<String, Object> cancelOrder(Long restaurantId, Long userId, Long orderId) {
+        LockedOrder order = lockOrder(restaurantId, orderId);
+        requireEditable(order.status());
+
+        jdbc.update(
+                """
+                UPDATE order_items
+                SET status = 'CANCELLED'
+                WHERE order_id = :orderId AND status = 'PENDING'
+                """,
+                new MapSqlParameterSource("orderId", orderId)
+        );
+        jdbc.update(
+                """
+                UPDATE restaurant_orders
+                SET status = 'CANCELLED', cancelled_by = :userId, cancelled_at = CURRENT_TIMESTAMP
+                WHERE id = :orderId AND restaurant_id = :restaurantId
                 """,
                 new MapSqlParameterSource()
                         .addValue("userId", userId)
                         .addValue("orderId", orderId)
                         .addValue("restaurantId", restaurantId)
         );
-        if (updated == 0) {
-            Integer count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM restaurant_orders WHERE id = :orderId AND restaurant_id = :restaurantId",
-                    new MapSqlParameterSource()
-                            .addValue("orderId", orderId)
-                            .addValue("restaurantId", restaurantId),
-                    Integer.class
-            );
-            if (count == null || count == 0) {
-                throw new ResourceNotFoundException("El pedido no existe");
-            }
+        return snapshot(restaurantId);
+    }
+
+    @Transactional
+    public Map<String, Object> startItem(Long restaurantId, Long userId, Long itemId) {
+        LockedItem item = lockItem(restaurantId, itemId);
+        if (item.orderStatus() == OrderStatus.CANCELLED || item.orderStatus() == OrderStatus.COMPLETED) {
+            throw new ConflictException("El pedido ya no admite cambios en cocina");
         }
+        if (item.itemStatus() != OrderItemStatus.PENDING) {
+            throw new ConflictException("El plato ya fue iniciado o finalizado");
+        }
+
+        jdbc.update(
+                """
+                UPDATE order_items
+                SET status = 'IN_PROGRESS', started_by = :userId, started_at = CURRENT_TIMESTAMP
+                WHERE id = :itemId AND status = 'PENDING'
+                """,
+                new MapSqlParameterSource()
+                        .addValue("userId", userId)
+                        .addValue("itemId", itemId)
+        );
+        updateOrderProgress(item.orderId(), userId);
+        return snapshot(restaurantId);
+    }
+
+    @Transactional
+    public Map<String, Object> completeItem(Long restaurantId, Long userId, Long itemId) {
+        LockedItem item = lockItem(restaurantId, itemId);
+        if (item.orderStatus() == OrderStatus.CANCELLED || item.orderStatus() == OrderStatus.COMPLETED) {
+            throw new ConflictException("El pedido ya no admite cambios en cocina");
+        }
+        if (item.itemStatus() != OrderItemStatus.IN_PROGRESS) {
+            throw new ConflictException("Primero inicia la preparacion del plato");
+        }
+
+        jdbc.update(
+                """
+                UPDATE order_items
+                SET status = 'COMPLETED', completed_by = :userId, completed_at = CURRENT_TIMESTAMP
+                WHERE id = :itemId AND status = 'IN_PROGRESS'
+                """,
+                new MapSqlParameterSource()
+                        .addValue("userId", userId)
+                        .addValue("itemId", itemId)
+        );
+        updateOrderProgress(item.orderId(), userId);
         return snapshot(restaurantId);
     }
 
     public Map<String, Object> snapshot(Long restaurantId) {
+        LocalDate serviceDate = currentServiceDate(restaurantId);
+        MapSqlParameterSource parameters = new MapSqlParameterSource()
+                .addValue("restaurantId", restaurantId)
+                .addValue("serviceDate", serviceDate);
+
         List<OrderRow> orders = jdbc.query(
                 """
-                SELECT id, daily_number, label, order_type, customer_name, status, created_at, completed_at
+                SELECT id, daily_number, label, order_type, customer_name, table_number, notes,
+                       status, created_at, updated_at, completed_at, cancelled_at
                 FROM restaurant_orders
                 WHERE restaurant_id = :restaurantId
+                  AND (service_date = :serviceDate OR status IN ('OPEN', 'IN_PROGRESS'))
                 ORDER BY created_at, id
                 """,
-                new MapSqlParameterSource("restaurantId", restaurantId),
+                parameters,
                 (rs, rowNum) -> new OrderRow(
                         rs.getLong("id"),
                         rs.getInt("daily_number"),
                         rs.getString("label"),
                         rs.getString("order_type"),
                         rs.getString("customer_name"),
-                        rs.getString("status"),
+                        rs.getString("table_number"),
+                        rs.getString("notes"),
+                        OrderStatus.valueOf(rs.getString("status")),
                         rs.getTimestamp("created_at").toInstant().toString(),
-                        rs.getTimestamp("completed_at") == null ? null : rs.getTimestamp("completed_at").toInstant().toString()
+                        timestamp(rs.getTimestamp("updated_at")),
+                        timestamp(rs.getTimestamp("completed_at")),
+                        timestamp(rs.getTimestamp("cancelled_at"))
                 )
         );
 
         List<ItemRow> items = jdbc.query(
                 """
-                SELECT oi.id, oi.order_id, oi.product_id, oi.product_name, oi.unit_price, oi.quantity
+                SELECT oi.id, oi.order_id, oi.product_id, oi.product_name, oi.unit_price,
+                       oi.quantity, oi.status, oi.notes, oi.started_at, oi.completed_at
                 FROM order_items oi
                 JOIN restaurant_orders o ON o.id = oi.order_id
                 WHERE o.restaurant_id = :restaurantId
-                ORDER BY oi.display_order, oi.id
+                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS'))
+                ORDER BY o.created_at, oi.display_order, oi.id
                 """,
-                new MapSqlParameterSource("restaurantId", restaurantId),
+                parameters,
                 (rs, rowNum) -> new ItemRow(
                         rs.getLong("id"),
                         rs.getLong("order_id"),
                         rs.getLong("product_id"),
                         rs.getString("product_name"),
                         rs.getBigDecimal("unit_price"),
-                        rs.getInt("quantity")
+                        rs.getInt("quantity"),
+                        OrderItemStatus.valueOf(rs.getString("status")),
+                        rs.getString("notes"),
+                        timestamp(rs.getTimestamp("started_at")),
+                        timestamp(rs.getTimestamp("completed_at"))
                 )
         );
 
@@ -138,9 +232,10 @@ public class OrderService {
                 JOIN order_items oi ON oi.id = oii.order_item_id
                 JOIN restaurant_orders o ON o.id = oi.order_id
                 WHERE o.restaurant_id = :restaurantId
+                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS'))
                 ORDER BY oii.display_order, oii.id
                 """,
-                new MapSqlParameterSource("restaurantId", restaurantId),
+                parameters,
                 (rs, rowNum) -> new ItemIngredientRow(
                         rs.getLong("id"),
                         rs.getLong("order_item_id"),
@@ -166,6 +261,124 @@ public class OrderService {
                 .map(order -> order.toMap(itemsByOrder.getOrDefault(order.id(), List.of())))
                 .toList();
         return Map.of("orders", orderMaps);
+    }
+
+    private ValidatedOrder validate(SaveOrderRequest request) {
+        if (request == null || request.type() == null) {
+            throw new IllegalArgumentException("Selecciona tipo de pedido");
+        }
+        if (request.items() == null || request.items().isEmpty()) {
+            throw new IllegalArgumentException("El pedido necesita al menos un producto");
+        }
+        if (request.items().size() > MAX_ORDER_ITEMS) {
+            throw new IllegalArgumentException("El pedido supera el limite de productos");
+        }
+
+        String customerName = cleanOptional(request.customerName(), 160, "El nombre de quien retira es demasiado largo");
+        String tableNumber = cleanOptional(request.tableNumber(), MAX_TABLE_LENGTH, "La mesa es demasiado larga");
+        String notes = cleanOptional(request.notes(), MAX_ORDER_NOTES_LENGTH, "Las observaciones son demasiado largas");
+        if (request.type() == OrderType.TAKE_AWAY) {
+            if (customerName.isBlank()) {
+                throw new IllegalArgumentException("El take away necesita nombre de quien retira");
+            }
+            tableNumber = "";
+        } else {
+            if (tableNumber.isBlank()) {
+                throw new IllegalArgumentException("El pedido indoor necesita mesa");
+            }
+            customerName = "";
+        }
+
+        List<ValidatedLine> lines = new ArrayList<>();
+        for (OrderLineRequest line : request.items()) {
+            if (line == null || line.productId() == null || line.quantity() == null || line.quantity() <= 0) {
+                throw new IllegalArgumentException("La cantidad pedida debe ser mayor a cero");
+            }
+            if (line.quantity() > 99) {
+                throw new IllegalArgumentException("La cantidad maxima por plato es 99");
+            }
+            lines.add(new ValidatedLine(
+                    line.productId(),
+                    line.quantity(),
+                    cleanOptional(line.notes(), MAX_ITEM_NOTES_LENGTH, "La observacion de un plato es demasiado larga")
+            ));
+        }
+        return new ValidatedOrder(request.type(), customerName, tableNumber, notes, lines);
+    }
+
+    private void requireEditable(OrderStatus status) {
+        if (status != OrderStatus.OPEN) {
+            throw new ConflictException("El pedido no se puede editar ni cancelar porque cocina ya lo inicio");
+        }
+    }
+
+    private LockedOrder lockOrder(Long restaurantId, Long orderId) {
+        return jdbc.query(
+                        """
+                        SELECT daily_number, status
+                        FROM restaurant_orders
+                        WHERE id = :orderId AND restaurant_id = :restaurantId
+                        FOR UPDATE
+                        """,
+                        new MapSqlParameterSource()
+                                .addValue("orderId", orderId)
+                                .addValue("restaurantId", restaurantId),
+                        (rs, rowNum) -> new LockedOrder(
+                                rs.getInt("daily_number"),
+                                OrderStatus.valueOf(rs.getString("status"))
+                        )
+                ).stream()
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("El pedido no existe"));
+    }
+
+    private LockedItem lockItem(Long restaurantId, Long itemId) {
+        Long orderId = jdbc.query(
+                        """
+                        SELECT oi.order_id
+                        FROM order_items oi
+                        JOIN restaurant_orders o ON o.id = oi.order_id
+                        WHERE oi.id = :itemId AND o.restaurant_id = :restaurantId
+                        """,
+                        new MapSqlParameterSource()
+                                .addValue("itemId", itemId)
+                                .addValue("restaurantId", restaurantId),
+                        (rs, rowNum) -> rs.getLong("order_id")
+                ).stream()
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("El plato no existe"));
+
+        LockedOrder order = lockOrder(restaurantId, orderId);
+        OrderItemStatus itemStatus = jdbc.queryForObject(
+                "SELECT status FROM order_items WHERE id = :itemId FOR UPDATE",
+                new MapSqlParameterSource("itemId", itemId),
+                (rs, rowNum) -> OrderItemStatus.valueOf(rs.getString("status"))
+        );
+        return new LockedItem(orderId, order.status(), itemStatus);
+    }
+
+    private void updateOrderProgress(Long orderId, Long userId) {
+        List<OrderItemStatus> statuses = jdbc.query(
+                "SELECT status FROM order_items WHERE order_id = :orderId",
+                new MapSqlParameterSource("orderId", orderId),
+                (rs, rowNum) -> OrderItemStatus.valueOf(rs.getString("status"))
+        );
+        boolean completed = !statuses.isEmpty() && statuses.stream().allMatch(status -> status == OrderItemStatus.COMPLETED);
+        if (completed) {
+            jdbc.update(
+                    """
+                    UPDATE restaurant_orders
+                    SET status = 'COMPLETED', completed_by = :userId, completed_at = CURRENT_TIMESTAMP
+                    WHERE id = :orderId
+                    """,
+                    new MapSqlParameterSource().addValue("userId", userId).addValue("orderId", orderId)
+            );
+            return;
+        }
+        jdbc.update(
+                "UPDATE restaurant_orders SET status = 'IN_PROGRESS' WHERE id = :orderId",
+                new MapSqlParameterSource("orderId", orderId)
+        );
     }
 
     private LocalDate currentServiceDate(Long restaurantId) {
@@ -194,7 +407,7 @@ public class OrderService {
             );
         }
 
-        // The development database runs in one process; PostgreSQL uses the atomic upsert above.
+        // H2 development runs in one process; PostgreSQL uses the atomic upsert above.
         synchronized (localSequenceLock) {
             List<Integer> numbers = jdbc.query(
                     """
@@ -240,24 +453,27 @@ public class OrderService {
             LocalDate serviceDate,
             int dailyNumber,
             String label,
-            OrderType type,
-            String customerName
+            ValidatedOrder order
     ) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbc.update(
                 """
                 INSERT INTO restaurant_orders
-                    (restaurant_id, service_date, daily_number, label, order_type, customer_name, status, created_by)
+                    (restaurant_id, service_date, daily_number, label, order_type, customer_name,
+                     table_number, notes, status, created_by)
                 VALUES
-                    (:restaurantId, :serviceDate, :dailyNumber, :label, :orderType, :customerName, 'OPEN', :createdBy)
+                    (:restaurantId, :serviceDate, :dailyNumber, :label, :orderType, :customerName,
+                     :tableNumber, :notes, 'OPEN', :createdBy)
                 """,
                 new MapSqlParameterSource()
                         .addValue("restaurantId", restaurantId)
                         .addValue("serviceDate", serviceDate)
                         .addValue("dailyNumber", dailyNumber)
                         .addValue("label", label)
-                        .addValue("orderType", type.name())
-                        .addValue("customerName", customerName)
+                        .addValue("orderType", order.type().name())
+                        .addValue("customerName", order.customerName())
+                        .addValue("tableNumber", order.tableNumber())
+                        .addValue("notes", order.notes())
                         .addValue("createdBy", userId),
                 keyHolder,
                 new String[]{"id"}
@@ -265,10 +481,19 @@ public class OrderService {
         return requiredKey(keyHolder, "No se pudo crear el pedido");
     }
 
+    private void insertOrderItems(Long restaurantId, Long orderId, List<ValidatedLine> lines) {
+        int itemPosition = 0;
+        for (ValidatedLine line : lines) {
+            ProductSnapshot product = loadProduct(restaurantId, line.productId());
+            Long orderItemId = insertOrderItem(orderId, product, line, itemPosition++);
+            copyIngredients(product.id(), orderItemId);
+        }
+    }
+
     private ProductSnapshot loadProduct(Long restaurantId, Long productId) {
-        return jdbc.query(
+        ProductSnapshot product = jdbc.query(
                         """
-                        SELECT p.id, p.name, p.price
+                        SELECT p.id, p.name, p.price, p.available
                         FROM products p
                         JOIN menu_categories c ON c.id = p.category_id
                         WHERE p.id = :productId AND c.restaurant_id = :restaurantId
@@ -280,33 +505,44 @@ public class OrderService {
                         (rs, rowNum) -> new ProductSnapshot(
                                 rs.getLong("id"),
                                 rs.getString("name"),
-                                rs.getBigDecimal("price")
+                                rs.getBigDecimal("price"),
+                                rs.getBoolean("available")
                         )
                 ).stream()
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Un producto del pedido ya no existe"));
+        if (!product.available()) {
+            throw new ConflictException(product.name() + " esta agotado");
+        }
+        return product;
     }
 
-    private Long insertOrderItem(Long orderId, ProductSnapshot product, int quantity, int displayOrder) {
+    private Long insertOrderItem(
+            Long orderId,
+            ProductSnapshot product,
+            ValidatedLine line,
+            int displayOrder
+    ) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbc.update(
                 """
                 INSERT INTO order_items
-                    (order_id, product_id, product_name, unit_price, quantity, display_order)
+                    (order_id, product_id, product_name, unit_price, quantity, display_order, status, notes)
                 VALUES
-                    (:orderId, :productId, :productName, :unitPrice, :quantity, :displayOrder)
+                    (:orderId, :productId, :productName, :unitPrice, :quantity, :displayOrder, 'PENDING', :notes)
                 """,
                 new MapSqlParameterSource()
                         .addValue("orderId", orderId)
                         .addValue("productId", product.id())
                         .addValue("productName", product.name())
                         .addValue("unitPrice", product.price())
-                        .addValue("quantity", quantity)
-                        .addValue("displayOrder", displayOrder),
+                        .addValue("quantity", line.quantity())
+                        .addValue("displayOrder", displayOrder)
+                        .addValue("notes", line.notes()),
                 keyHolder,
                 new String[]{"id"}
         );
-        return requiredKey(keyHolder, "No se pudo crear el item del pedido");
+        return requiredKey(keyHolder, "No se pudo crear el plato del pedido");
     }
 
     private void copyIngredients(Long productId, Long orderItemId) {
@@ -325,6 +561,24 @@ public class OrderService {
         );
     }
 
+    private String buildLabel(OrderType type, int dailyNumber, String customerName, String tableNumber) {
+        return type == OrderType.INDOOR
+                ? "InDoor " + dailyNumber + " - Mesa " + tableNumber
+                : "Take Away " + dailyNumber + " " + customerName;
+    }
+
+    private String cleanOptional(String value, int maxLength, String message) {
+        String clean = value == null ? "" : value.trim();
+        if (clean.length() > maxLength) {
+            throw new IllegalArgumentException(message);
+        }
+        return clean;
+    }
+
+    private String timestamp(java.sql.Timestamp value) {
+        return value == null ? null : value.toInstant().toString();
+    }
+
     private Long requiredKey(KeyHolder keyHolder, String message) {
         Number key = keyHolder.getKey();
         if (key == null) {
@@ -341,13 +595,37 @@ public class OrderService {
         }
     }
 
-    public record CreateOrderRequest(OrderType type, String customerName, List<OrderLineRequest> items) {
+    public record SaveOrderRequest(
+            OrderType type,
+            String customerName,
+            String tableNumber,
+            String notes,
+            List<OrderLineRequest> items
+    ) {
     }
 
-    public record OrderLineRequest(Long productId, Integer quantity) {
+    public record OrderLineRequest(Long productId, Integer quantity, String notes) {
     }
 
-    private record ProductSnapshot(Long id, String name, BigDecimal price) {
+    private record ValidatedOrder(
+            OrderType type,
+            String customerName,
+            String tableNumber,
+            String notes,
+            List<ValidatedLine> items
+    ) {
+    }
+
+    private record ValidatedLine(Long productId, int quantity, String notes) {
+    }
+
+    private record ProductSnapshot(Long id, String name, BigDecimal price, boolean available) {
+    }
+
+    private record LockedOrder(int dailyNumber, OrderStatus status) {
+    }
+
+    private record LockedItem(Long orderId, OrderStatus orderStatus, OrderItemStatus itemStatus) {
     }
 
     private record OrderRow(
@@ -356,9 +634,13 @@ public class OrderService {
             String label,
             String type,
             String customerName,
-            String status,
+            String tableNumber,
+            String notes,
+            OrderStatus status,
             String createdAt,
-            String completedAt
+            String updatedAt,
+            String completedAt,
+            String cancelledAt
     ) {
         Map<String, Object> toMap(List<Map<String, Object>> items) {
             Map<String, Object> map = new LinkedHashMap<>();
@@ -367,15 +649,32 @@ public class OrderService {
             map.put("label", label);
             map.put("type", type);
             map.put("customerName", customerName);
-            map.put("status", status);
+            map.put("tableNumber", tableNumber);
+            map.put("notes", notes);
+            map.put("status", status.name());
+            map.put("editable", status == OrderStatus.OPEN);
+            map.put("cancellable", status == OrderStatus.OPEN);
             map.put("createdAt", createdAt);
+            map.put("updatedAt", updatedAt);
             map.put("completedAt", completedAt);
+            map.put("cancelledAt", cancelledAt);
             map.put("items", items);
             return map;
         }
     }
 
-    private record ItemRow(Long id, Long orderId, Long productId, String productName, BigDecimal unitPrice, int quantity) {
+    private record ItemRow(
+            Long id,
+            Long orderId,
+            Long productId,
+            String productName,
+            BigDecimal unitPrice,
+            int quantity,
+            OrderItemStatus status,
+            String notes,
+            String startedAt,
+            String completedAt
+    ) {
         Map<String, Object> toMap(List<Map<String, Object>> ingredients) {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("id", id);
@@ -383,6 +682,10 @@ public class OrderService {
             map.put("productName", productName);
             map.put("unitPrice", unitPrice);
             map.put("quantity", quantity);
+            map.put("status", status.name());
+            map.put("notes", notes);
+            map.put("startedAt", startedAt);
+            map.put("completedAt", completedAt);
             map.put("ingredients", ingredients);
             return map;
         }

@@ -15,6 +15,18 @@
     }).format(Number(value || 0));
   }
 
+  const statusLabels = {
+    OPEN: "Pendiente",
+    IN_PROGRESS: "En preparacion",
+    COMPLETED: "Finalizado",
+    CANCELLED: "Cancelado",
+    PENDING: "Pendiente",
+  };
+
+  function statusLabel(status) {
+    return statusLabels[status] || status;
+  }
+
   async function ensureCsrf(force = false) {
     if (csrfToken && !force) return csrfToken;
     const response = await fetch("/api/csrf", { credentials: "same-origin" });
@@ -281,6 +293,20 @@
       );
     }
 
+    async function toggleAvailability(product) {
+      setError("");
+      try {
+        const nextMenu = await api(`/api/products/${product.id}/availability`, {
+          method: "PATCH",
+          body: { available: !product.available },
+        });
+        onMenuChanged(nextMenu);
+        setToast(product.available ? "Producto marcado como agotado" : "Producto disponible");
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
     return h(
       "div",
       { className: "layout" },
@@ -393,12 +419,22 @@
               selectedCategory?.products.map((product) =>
                 h(
                   "article",
-                  { className: "product-item", key: product.id },
-                  h("div", { className: "price-line" }, h("strong", null, product.name), h("span", { className: "pill" }, money(product.price))),
+                  { className: "product-item" + (product.available ? "" : " unavailable"), key: product.id },
+                  h(
+                    "div",
+                    { className: "price-line" },
+                    h("strong", null, product.name),
+                    h("span", { className: "pill" }, product.available ? money(product.price) : "Agotado")
+                  ),
                   h(
                     "p",
                     { className: "muted" },
                     product.ingredients.map((ingredient) => `${ingredient.quantity} ${ingredient.unit} ${ingredient.name}`).join(" · ")
+                  ),
+                  h(
+                    "button",
+                    { className: "secondary-btn availability-btn", onClick: () => toggleAvailability(product) },
+                    product.available ? "Marcar agotado" : "Volver a habilitar"
                   )
                 )
               )
@@ -412,16 +448,24 @@
   function WaiterDashboard({ menu, orders, onOrdersChanged, setToast }) {
     const [type, setType] = useState("INDOOR");
     const [customerName, setCustomerName] = useState("");
+    const [tableNumber, setTableNumber] = useState("");
+    const [orderNotes, setOrderNotes] = useState("");
     const [quantities, setQuantities] = useState({});
+    const [itemNotes, setItemNotes] = useState({});
+    const [editingOrderId, setEditingOrderId] = useState(null);
     const [error, setError] = useState("");
     const categories = menu.categories || [];
 
     const selectedItems = useMemo(() => {
       const products = categories.flatMap((category) => category.products);
       return products
-        .map((product) => ({ product, quantity: Number(quantities[product.id] || 0) }))
+        .map((product) => ({
+          product,
+          quantity: Number(quantities[product.id] || 0),
+          notes: itemNotes[product.id] || "",
+        }))
         .filter((item) => item.quantity > 0);
-    }, [categories, quantities]);
+    }, [categories, quantities, itemNotes]);
 
     const total = selectedItems.reduce((sum, item) => sum + Number(item.product.price) * item.quantity, 0);
 
@@ -436,18 +480,65 @@
       event.preventDefault();
       setError("");
       try {
-        const nextOrders = await api("/api/orders", {
-          method: "POST",
+        const nextOrders = await api(editingOrderId ? `/api/orders/${editingOrderId}` : "/api/orders", {
+          method: editingOrderId ? "PATCH" : "POST",
           body: {
             type,
             customerName,
-            items: selectedItems.map((item) => ({ productId: item.product.id, quantity: item.quantity })),
+            tableNumber,
+            notes: orderNotes,
+            items: selectedItems.map((item) => ({
+              productId: item.product.id,
+              quantity: item.quantity,
+              notes: item.notes,
+            })),
           },
         });
         onOrdersChanged(nextOrders);
-        setQuantities({});
-        setCustomerName("");
-        setToast("Pedido enviado a cocina");
+        resetDraft();
+        setToast(editingOrderId ? "Pedido actualizado" : "Pedido enviado a cocina");
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    function resetDraft() {
+      setType("INDOOR");
+      setCustomerName("");
+      setTableNumber("");
+      setOrderNotes("");
+      setQuantities({});
+      setItemNotes({});
+      setEditingOrderId(null);
+      setError("");
+    }
+
+    function editOrder(order) {
+      const nextQuantities = {};
+      const nextItemNotes = {};
+      order.items.forEach((item) => {
+        nextQuantities[item.productId] = item.quantity;
+        nextItemNotes[item.productId] = item.notes || "";
+      });
+      setType(order.type);
+      setCustomerName(order.customerName || "");
+      setTableNumber(order.tableNumber || "");
+      setOrderNotes(order.notes || "");
+      setQuantities(nextQuantities);
+      setItemNotes(nextItemNotes);
+      setEditingOrderId(order.id);
+      setError("");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function cancelOrder(order) {
+      if (!window.confirm(`Cancelar ${order.label}?`)) return;
+      setError("");
+      try {
+        const nextOrders = await api(`/api/orders/${order.id}`, { method: "DELETE" });
+        onOrdersChanged(nextOrders);
+        if (editingOrderId === order.id) resetDraft();
+        setToast("Pedido cancelado");
       } catch (err) {
         setError(err.message);
       }
@@ -459,22 +550,36 @@
       h(
         "aside",
         { className: "sidebar" },
-        h("h2", { className: "section-title" }, "Iniciar pedido"),
+        h("h2", { className: "section-title" }, editingOrderId ? "Editar pedido" : "Iniciar pedido"),
         h(
           "form",
           { className: "form-stack", onSubmit: createOrder },
+          editingOrderId && h("div", { className: "editing-banner" }, "Editable hasta que cocina inicie un plato."),
           h(
             "div",
             { className: "segmented" },
             h("button", { type: "button", className: type === "INDOOR" ? "active" : "", onClick: () => setType("INDOOR") }, "Indoor"),
             h("button", { type: "button", className: type === "TAKE_AWAY" ? "active" : "", onClick: () => setType("TAKE_AWAY") }, "Take away")
           ),
+          type === "INDOOR" &&
+            h(TextField, { label: "Mesa", value: tableNumber, onChange: setTableNumber }),
           type === "TAKE_AWAY" &&
             h(TextField, { label: "Nombre de quien retira", value: customerName, onChange: setCustomerName }),
+          h(TextAreaField, {
+            label: "Observaciones, alergias o preferencias",
+            value: orderNotes,
+            onChange: setOrderNotes,
+            maxLength: 1000,
+          }),
           h("div", { className: "row" }, h("span", { className: "muted" }, "Items"), h("strong", null, selectedItems.length)),
           h("div", { className: "row" }, h("span", { className: "muted" }, "Total"), h("span", { className: "total" }, money(total))),
           error && h("div", { className: "error" }, error),
-          h("button", { className: "primary-btn", disabled: selectedItems.length === 0 }, "Enviar a cocina")
+          h(
+            "button",
+            { className: "primary-btn", disabled: selectedItems.length === 0 },
+            editingOrderId ? "Guardar cambios" : "Enviar a cocina"
+          ),
+          editingOrderId && h("button", { type: "button", className: "secondary-btn", onClick: resetDraft }, "Descartar edicion")
         ),
         h("h3", null, "Pedidos recientes"),
         h(
@@ -484,7 +589,19 @@
             .reverse()
             .slice(0, 8)
             .map((order) =>
-              h("div", { className: "recent-item", key: order.id }, h("strong", null, order.label), h("small", null, order.status === "OPEN" ? "En cocina" : "Finalizado"))
+              h(
+                "div",
+                { className: "recent-item", key: order.id },
+                h("div", { className: "row" }, h("strong", null, order.label), h("span", { className: `status status-${order.status.toLowerCase()}` }, statusLabel(order.status))),
+                order.notes && h("small", null, order.notes),
+                order.editable &&
+                  h(
+                    "div",
+                    { className: "recent-actions" },
+                    h("button", { className: "secondary-btn", onClick: () => editOrder(order) }, "Editar"),
+                    h("button", { className: "danger-outline-btn", onClick: () => cancelOrder(order) }, "Cancelar")
+                  )
+              )
             )
         )
       ),
@@ -510,14 +627,19 @@
                   category.products.map((product) =>
                     h(
                       "article",
-                      { className: "menu-item", key: product.id },
-                      h("div", null, h("strong", null, product.name), h("div", { className: "muted" }, money(product.price))),
+                      { className: "menu-item" + (product.available ? "" : " unavailable"), key: product.id },
+                      h(
+                        "div",
+                        null,
+                        h("strong", null, product.name),
+                        h("div", { className: "muted" }, product.available ? money(product.price) : "Agotado")
+                      ),
                       h(
                         "div",
                         { className: "stepper" },
-                        h("button", { type: "button", onClick: () => bump(product.id, -1), title: "Restar" }, "-"),
+                        h("button", { type: "button", disabled: !quantities[product.id], onClick: () => bump(product.id, -1), title: "Restar" }, "-"),
                         h("output", null, quantities[product.id] || 0),
-                        h("button", { type: "button", onClick: () => bump(product.id, 1), title: "Sumar" }, "+")
+                        h("button", { type: "button", disabled: !product.available, onClick: () => bump(product.id, 1), title: "Sumar" }, "+")
                       )
                     )
                   )
@@ -531,7 +653,18 @@
             h("h2", { className: "section-title" }, "Seleccion"),
             selectedItems.length === 0 && h("div", { className: "empty" }, "Selecciona productos del menu."),
             selectedItems.map((item) =>
-              h("div", { className: "product-item", key: item.product.id }, h("div", { className: "quantity-line" }, h("strong", null, `${item.quantity}x ${item.product.name}`), h("span", null, money(Number(item.product.price) * item.quantity))))
+              h(
+                "div",
+                { className: "product-item", key: item.product.id },
+                h("div", { className: "quantity-line" }, h("strong", null, `${item.quantity}x ${item.product.name}`), h("span", null, money(Number(item.product.price) * item.quantity))),
+                h(TextAreaField, {
+                  label: "Observacion para este plato",
+                  value: item.notes,
+                  onChange: (value) => setItemNotes((current) => ({ ...current, [item.product.id]: value })),
+                  maxLength: 500,
+                  rows: 2,
+                })
+              )
             )
           )
         )
@@ -540,7 +673,7 @@
   }
 
   function CookDashboard({ orders, notificationTick, onOrdersChanged, setToast }) {
-    const [index, setIndex] = useState(0);
+    const [currentItemId, setCurrentItemId] = useState(null);
     const [soundEnabled, setSoundEnabled] = useState(false);
     const [error, setError] = useState("");
     const audioRef = useRef(null);
@@ -548,26 +681,26 @@
     const swipeStartRef = useRef(null);
 
     const openOrders = useMemo(
-      () => (orders.orders || []).filter((order) => order.status === "OPEN"),
+      () => (orders.orders || []).filter((order) => ["OPEN", "IN_PROGRESS"].includes(order.status)),
       [orders]
     );
     const cards = useMemo(
       () =>
         openOrders.flatMap((order) =>
-          order.items.map((item) => ({
-            order,
-            item,
-          }))
+          order.items
+            .filter((item) => ["PENDING", "IN_PROGRESS"].includes(item.status))
+            .map((item) => ({ order, item }))
         ),
       [openOrders]
     );
-    const current = cards[index] || null;
+    const currentIndex = Math.max(0, cards.findIndex((card) => card.item.id === currentItemId));
+    const current = cards[currentIndex] || null;
 
     useEffect(() => {
-      if (index > Math.max(cards.length - 1, 0)) {
-        setIndex(Math.max(cards.length - 1, 0));
+      if (!cards.some((card) => card.item.id === currentItemId)) {
+        setCurrentItemId(cards[0]?.item.id || null);
       }
-    }, [cards.length, index]);
+    }, [cards, currentItemId]);
 
     useEffect(() => {
       if (notificationTick > 0) {
@@ -602,21 +735,25 @@
 
     function move(delta) {
       if (cards.length === 0) return;
-      setIndex((currentIndex) => Math.min(cards.length - 1, Math.max(0, currentIndex + delta)));
+      const nextIndex = Math.min(cards.length - 1, Math.max(0, currentIndex + delta));
+      setCurrentItemId(cards[nextIndex].item.id);
     }
 
     function goToOrder(orderId) {
       const targetIndex = cards.findIndex((card) => card.order.id === orderId);
-      if (targetIndex >= 0) setIndex(targetIndex);
+      if (targetIndex >= 0) setCurrentItemId(cards[targetIndex].item.id);
     }
 
-    async function completeCurrentOrder() {
+    async function advanceCurrentItem() {
       if (!current) return;
       setError("");
       try {
-        const nextOrders = await api(`/api/orders/${current.order.id}/complete`, { method: "POST" });
+        const action = current.item.status === "PENDING" ? "start" : "complete";
+        const nextItemId = cards[currentIndex + 1]?.item.id || cards[currentIndex - 1]?.item.id || null;
+        const nextOrders = await api(`/api/orders/items/${current.item.id}/${action}`, { method: "POST" });
         onOrdersChanged(nextOrders);
-        setToast("Pedido finalizado");
+        if (action === "complete") setCurrentItemId(nextItemId);
+        setToast(action === "start" ? "Preparacion iniciada" : "Plato finalizado");
       } catch (err) {
         setError(err.message);
       }
@@ -654,7 +791,8 @@
                 onClick: () => goToOrder(order.id),
               },
               h("strong", null, order.label),
-              h("small", null, `${order.items.length} plato(s)`)
+              h("small", null, `${order.items.filter((item) => ["PENDING", "IN_PROGRESS"].includes(item.status)).length} plato(s) activos`),
+              h("span", { className: `status status-${order.status.toLowerCase()}` }, statusLabel(order.status))
             )
           )
         )
@@ -677,17 +815,31 @@
                 onPointerDown,
                 onPointerUp,
               },
-              h("div", { className: "cook-card-header" }, h("span", null, current.order.label), h("span", null, `${index + 1} / ${cards.length}`)),
+              h(
+                "div",
+                { className: "cook-card-header" },
+                h("span", null, current.order.label),
+                h("span", null, `${currentIndex + 1} / ${cards.length}`)
+              ),
               h(
                 "div",
                 { className: "cook-card-body" },
+                h("span", { className: `status status-${current.item.status.toLowerCase()}` }, statusLabel(current.item.status)),
                 h("h1", { className: "dish-title" }, current.item.productName),
                 h("p", { className: "dish-qty" }, `Cantidad Platos: ${current.item.quantity}`),
+                current.order.notes &&
+                  h("div", { className: "kitchen-note critical-note" }, h("strong", null, "OBSERVACIONES DEL PEDIDO"), h("p", null, current.order.notes)),
+                current.item.notes &&
+                  h("div", { className: "kitchen-note" }, h("strong", null, "INDICACION DEL PLATO"), h("p", null, current.item.notes)),
                 h(
                   "ul",
                   { className: "ingredient-list" },
                   current.item.ingredients.map((ingredient) =>
-                    h("li", { key: ingredient.id }, `${ingredient.quantity} ${ingredient.unit} ${ingredient.name}`)
+                    h(
+                      "li",
+                      { key: ingredient.id },
+                      `${Number(ingredient.quantity * current.item.quantity).toLocaleString("es-AR")} ${ingredient.unit} ${ingredient.name}`
+                    )
                   )
                 )
               ),
@@ -695,7 +847,11 @@
                 "div",
                 { className: "cook-card-footer" },
                 h("button", { className: "arrow-btn", onClick: () => move(-1), title: "Anterior" }, "<"),
-                h("button", { className: "success-btn", onClick: completeCurrentOrder }, "Finalizar pedido"),
+                h(
+                  "button",
+                  { className: current.item.status === "PENDING" ? "primary-btn" : "success-btn", onClick: advanceCurrentItem },
+                  current.item.status === "PENDING" ? "Iniciar preparacion" : "Marcar plato listo"
+                ),
                 h("button", { className: "arrow-btn", onClick: () => move(1), title: "Siguiente" }, ">")
               )
             )
@@ -715,6 +871,20 @@
         autoFocus,
         min,
         step,
+        onChange: (event) => onChange(event.target.value),
+      })
+    );
+  }
+
+  function TextAreaField({ label, value, onChange, maxLength, rows = 3 }) {
+    return h(
+      "div",
+      { className: "field" },
+      h("label", null, label),
+      h("textarea", {
+        value,
+        maxLength,
+        rows,
         onChange: (event) => onChange(event.target.value),
       })
     );

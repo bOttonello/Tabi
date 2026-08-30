@@ -29,7 +29,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 
@@ -44,7 +45,8 @@ button:disabled {
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   min-height: 42px;
   border: 1px solid var(--line);
@@ -56,8 +58,15 @@ select {
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: var(--blue);
+}
+
+textarea {
+  resize: vertical;
+  min-height: 74px;
+  padding: 10px 12px;
 }
 
 .app-shell {
@@ -193,6 +202,16 @@ select:focus {
   color: #190606;
 }
 
+.danger-outline-btn {
+  min-height: 38px;
+  border-radius: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--red);
+  background: transparent;
+  color: #ffabab;
+  font-weight: 800;
+}
+
 .ghost-btn {
   background: transparent;
   border: 1px solid var(--line);
@@ -265,6 +284,16 @@ select:focus {
   background: var(--panel);
   border-radius: 8px;
   padding: 12px;
+}
+
+.product-item.unavailable,
+.menu-item.unavailable {
+  border-color: #6a4b4b;
+  background: #1d1718;
+}
+
+.availability-btn {
+  width: 100%;
 }
 
 .category-item {
@@ -384,14 +413,64 @@ select:focus {
   font-weight: 900;
 }
 
+.editing-banner {
+  border-left: 3px solid var(--amber);
+  background: #241f14;
+  color: #f3d690;
+  padding: 10px 12px;
+}
+
+.recent-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.status {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 8px;
+  color: var(--soft);
+  font-size: 12px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.status-open,
+.status-pending {
+  border-color: #8a6c2d;
+  color: #f3d690;
+}
+
+.status-in_progress {
+  border-color: var(--blue);
+  color: #a9d8fa;
+}
+
+.status-completed {
+  border-color: var(--green-strong);
+  color: #8ee8b3;
+}
+
+.status-cancelled {
+  border-color: var(--red);
+  color: #ffabab;
+}
+
 .kitchen-layout {
   grid-template-columns: 300px minmax(0, 1fr);
 }
 
 .kitchen-main {
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto minmax(0, 1fr);
   gap: 18px;
+  height: calc(100vh - 64px);
+  overflow: hidden;
 }
 
 .kitchen-toolbar {
@@ -414,8 +493,13 @@ select:focus {
   margin-top: 4px;
 }
 
+.order-list-item .status {
+  margin-top: 8px;
+}
+
 .cook-card {
-  min-height: min(660px, calc(100vh - 150px));
+  min-height: 0;
+  height: 100%;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #15181c;
@@ -437,24 +521,51 @@ select:focus {
 }
 
 .cook-card-body {
+  min-height: 0;
   padding: clamp(24px, 5vw, 54px);
   display: grid;
   align-content: center;
   justify-items: start;
+  gap: 14px;
+  overflow-y: auto;
 }
 
 .dish-title {
-  margin: 0 0 16px;
+  margin: 0;
   font-size: clamp(46px, 8vw, 104px);
   line-height: 0.95;
   letter-spacing: 0;
 }
 
 .dish-qty {
-  margin: 0 0 30px;
+  margin: 0 0 12px;
   font-size: clamp(26px, 4vw, 44px);
   font-weight: 900;
   color: var(--amber);
+}
+
+.kitchen-note {
+  width: 100%;
+  border: 2px solid var(--amber);
+  background: #2b2415;
+  color: #fff1c4;
+  padding: 14px 16px;
+}
+
+.kitchen-note.critical-note {
+  border-color: var(--red);
+  background: #2c1718;
+  color: #ffd1d1;
+}
+
+.kitchen-note strong {
+  font-size: 14px;
+}
+
+.kitchen-note p {
+  margin: 6px 0 0;
+  font-size: clamp(20px, 2.5vw, 30px);
+  font-weight: 800;
 }
 
 .ingredient-list {
@@ -490,7 +601,8 @@ select:focus {
 }
 
 .done-state {
-  min-height: min(620px, calc(100vh - 150px));
+  min-height: 0;
+  height: 100%;
   border: 1px solid #24643d;
   border-radius: 8px;
   display: grid;
@@ -550,6 +662,17 @@ select:focus {
 
   .main {
     padding: 18px;
+  }
+
+  .kitchen-main {
+    height: auto;
+    overflow: visible;
+  }
+
+  .cook-card,
+  .done-state {
+    min-height: min(620px, calc(100vh - 130px));
+    height: auto;
   }
 }
 

@@ -53,14 +53,24 @@ class OrderPersistenceIntegrationTest {
         Map<String, Object> orders = orderService.createOrder(
                 restaurantId,
                 waiterId,
-                new OrderService.CreateOrderRequest(
+                new OrderService.SaveOrderRequest(
                         OrderType.INDOOR,
                         "",
-                        List.of(new OrderService.OrderLineRequest(productId, 2))
+                        "12",
+                        "Alergia a los frutos secos",
+                        List.of(new OrderService.OrderLineRequest(productId, 2, "Sin pimienta"))
                 )
         );
 
-        assertThat(orders.toString()).contains("InDoor 1", "Carbonara persistente", "Pasta", "Huevo");
+        assertThat(orders.toString()).contains(
+                "InDoor 1 - Mesa 12",
+                "Carbonara persistente",
+                "Alergia a los frutos secos",
+                "Sin pimienta",
+                "Pasta",
+                "Huevo",
+                "PENDING"
+        );
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM restaurant_orders", Integer.class)).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM order_item_ingredients", Integer.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT created_by FROM restaurant_orders", Long.class)).isEqualTo(waiterId);

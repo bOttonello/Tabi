@@ -36,7 +36,7 @@ public class MenuService {
 
         List<ProductRow> products = jdbc.query(
                 """
-                SELECT p.id, p.category_id, p.name, p.price
+                SELECT p.id, p.category_id, p.name, p.price, p.available
                 FROM products p
                 JOIN menu_categories c ON c.id = p.category_id
                 WHERE c.restaurant_id = :restaurantId AND c.active = TRUE AND p.active = TRUE
@@ -167,6 +167,29 @@ public class MenuService {
         return snapshot(restaurantId);
     }
 
+    @Transactional
+    public Map<String, Object> setProductAvailability(Long restaurantId, Long productId, boolean available) {
+        int updated = jdbc.update(
+                """
+                UPDATE products
+                SET available = :available
+                WHERE id = :productId AND active = TRUE
+                  AND category_id IN (
+                      SELECT id FROM menu_categories
+                      WHERE restaurant_id = :restaurantId AND active = TRUE
+                  )
+                """,
+                new MapSqlParameterSource()
+                        .addValue("available", available)
+                        .addValue("productId", productId)
+                        .addValue("restaurantId", restaurantId)
+        );
+        if (updated == 0) {
+            throw new IllegalArgumentException("El producto no existe");
+        }
+        return snapshot(restaurantId);
+    }
+
     private String requireText(String value, String message) {
         if (value == null || value.trim().isBlank()) {
             throw new IllegalArgumentException(message);
@@ -191,7 +214,8 @@ public class MenuService {
                 rs.getLong("id"),
                 rs.getLong("category_id"),
                 rs.getString("name"),
-                rs.getBigDecimal("price")
+                rs.getBigDecimal("price"),
+                rs.getBoolean("available")
         );
     }
 
@@ -226,13 +250,14 @@ public class MenuService {
         }
     }
 
-    private record ProductRow(Long id, Long categoryId, String name, BigDecimal price) {
+    private record ProductRow(Long id, Long categoryId, String name, BigDecimal price, boolean available) {
         Map<String, Object> toMap(List<Map<String, Object>> ingredients) {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("id", id);
             map.put("categoryId", categoryId);
             map.put("name", name);
             map.put("price", price);
+            map.put("available", available);
             map.put("ingredients", ingredients);
             return map;
         }

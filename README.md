@@ -1,6 +1,14 @@
 # Tabi Restaurante
 
-Tabi centraliza la operacion entre gerente, meseros y cocina. El backend usa Spring Boot, PostgreSQL, Flyway y sesiones persistidas en base de datos; el frontend React se sirve desde la misma aplicacion.
+Tabi centraliza la operacion entre gerente, meseros y cocina. El backend usa Spring Boot, PostgreSQL, Flyway y sesiones persistidas en base de datos; React y sus dependencias se sirven desde la misma aplicacion para que las tablets no dependan de una conexion externa.
+
+## Flujo operativo
+
+- El gerente administra categorias, productos, recetas y disponibilidad. Un producto agotado sigue visible pero no puede agregarse a pedidos nuevos.
+- El mesero crea pedidos indoor con mesa o take away con nombre de retiro. Puede registrar observaciones generales y por plato.
+- Un pedido se puede editar o cancelar mientras todos sus platos esten pendientes. Cuando cocina inicia uno, el pedido queda bloqueado.
+- Cocina mueve cada plato de `PENDING` a `IN_PROGRESS` y luego a `COMPLETED`. El pedido se completa automaticamente cuando todos sus platos estan listos.
+- Los cambios de menu, pedidos y estados se distribuyen en tiempo real a las sesiones del restaurante.
 
 ## Ejecutar para desarrollo
 
@@ -43,9 +51,9 @@ En produccion se deben usar secretos propios, HTTPS y `SECURE_COOKIE=true`.
 
 Los usuarios se crean una sola vez al iniciar una base nueva. Sus contrasenas se almacenan con BCrypt.
 
-- `gerente`: administra categorias y productos.
-- `mesero`: crea pedidos.
-- `cocinero`: finaliza pedidos.
+- `gerente`: administra categorias, productos y disponibilidad.
+- `mesero`: crea, edita y cancela pedidos segun su estado.
+- `cocinero`: inicia y finaliza cada plato.
 
 La contrasena inicial es `1234` y se puede cambiar con `TABI_BOOTSTRAP_PASSWORD` antes del primer inicio.
 
@@ -62,4 +70,4 @@ La contrasena inicial es `1234` y se puede cambiar con `TABI_BOOTSTRAP_PASSWORD`
 mvn test
 ```
 
-Las pruebas cubren login, hash de contrasena, sesiones persistidas, CSRF, autorizacion por rol y persistencia de pedidos con su receta historica.
+Las pruebas cubren login, hash de contrasena, sesiones persistidas, CSRF, autorizacion por rol, receta historica, productos agotados y las transiciones de estado de pedidos y platos.

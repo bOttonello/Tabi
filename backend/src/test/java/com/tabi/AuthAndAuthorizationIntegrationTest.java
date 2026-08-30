@@ -15,7 +15,9 @@ import org.springframework.test.web.servlet.MockMvc;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -91,6 +93,29 @@ class AuthAndAuthorizationIntegrationTest {
                         .with(user(manager))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"name\":\"Sin token\"}"))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void waiterAndCookActionsAreSeparatedByRole() throws Exception {
+        TabiPrincipal waiter = principal("mesero", UserRole.WAITER);
+        TabiPrincipal cook = principal("cocinero", UserRole.COOK);
+
+        mockMvc.perform(post("/api/orders/items/999/start")
+                        .with(user(waiter))
+                        .with(csrf()))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/orders/999")
+                        .with(user(cook))
+                        .with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(delete("/api/orders/999")
+                        .with(user(cook))
+                        .with(csrf()))
                 .andExpect(status().isForbidden());
     }
 
