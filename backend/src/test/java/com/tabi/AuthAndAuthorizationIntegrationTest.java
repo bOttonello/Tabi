@@ -119,6 +119,40 @@ class AuthAndAuthorizationIntegrationTest {
                 .andExpect(status().isForbidden());
     }
 
+    @Test
+    void deliveryPriorityAndMetricsEnforcePermissionsAndValidation() throws Exception {
+        TabiPrincipal waiter = principal("mesero", UserRole.WAITER);
+        TabiPrincipal cook = principal("cocinero", UserRole.COOK);
+        TabiPrincipal manager = principal("gerente", UserRole.MANAGER);
+        mockMvc.perform(get("/api/metrics").with(user(manager)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.serviceDate").exists());
+        mockMvc.perform(get("/api/metrics").with(user(waiter))).andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/metrics").with(user(cook))).andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/metrics")).andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/orders/999/confirm").with(user(cook)).with(csrf()))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/orders/999/confirm").with(user(manager)).with(csrf()))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/orders/999/confirm").with(user(waiter)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/orders/999/confirm").with(user(waiter)).with(csrf()))
+                .andExpect(status().isNotFound());
+        for (TabiPrincipal actor : new TabiPrincipal[]{waiter, cook, manager}) {
+            mockMvc.perform(patch("/api/orders/999/priority").with(user(actor)).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"priority\":\"URGENT\"}"))
+                    .andExpect(status().isNotFound());
+        }
+        mockMvc.perform(patch("/api/orders/999/priority").with(user(waiter))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"priority\":\"URGENT\"}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(patch("/api/orders/999/priority").with(user(cook)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(patch("/api/orders/999/priority").with(user(cook)).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"priority\":\"INVALID\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
     private TabiPrincipal principal(String username, UserRole role) {
         return jdbc.queryForObject(
                 """

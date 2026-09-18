@@ -76,6 +76,32 @@ public class OrderController {
         return orders;
     }
 
+    @PatchMapping("/{orderId}/priority")
+    public Map<String, Object> setPriority(
+            @AuthenticationPrincipal TabiPrincipal principal,
+            @PathVariable Long orderId,
+            @RequestBody PriorityRequest request
+    ) {
+        Map<String, Object> orders = orderService.setPriority(
+                principal.restaurantId(), principal.userId(), orderId, request.priority()
+        );
+        realtimeHub.broadcastOrderUpdate(principal.restaurantId(), orders);
+        return orders;
+    }
+
+    @PostMapping("/{orderId}/confirm")
+    public Map<String, Object> confirmDelivery(
+            @AuthenticationPrincipal TabiPrincipal principal,
+            @PathVariable Long orderId
+    ) {
+        Map<String, Object> orders = orderService.confirmDelivery(principal.restaurantId(), principal.userId(), orderId);
+        realtimeHub.broadcast(principal.restaurantId(), "orders", orders);
+        return orders;
+    }
+
+    public record PriorityRequest(OrderPriority priority) {
+    }
+
     @PostMapping("/items/{itemId}/complete")
     public Map<String, Object> completeItem(
             @AuthenticationPrincipal TabiPrincipal principal,
@@ -83,6 +109,17 @@ public class OrderController {
     ) {
         Map<String, Object> orders = orderService.completeItem(principal.restaurantId(), principal.userId(), itemId);
         realtimeHub.broadcast(principal.restaurantId(), "orders", orders);
+        notifyReadyOrder(principal.restaurantId(), itemId, orders);
         return orders;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void notifyReadyOrder(Long restaurantId, Long itemId, Map<String, Object> snapshot) {
+        for (Map<String, Object> order : (java.util.List<Map<String, Object>>) snapshot.get("orders")) {
+            java.util.List<Map<String, Object>> items = (java.util.List<Map<String, Object>>) order.get("items");
+            if ("READY".equals(order.get("status")) && items.stream().anyMatch(item -> itemId.equals(item.get("id")))) {
+                realtimeHub.broadcastReadyOrder(restaurantId, order.get("id"), order.get("label"));
+            }
+        }
     }
 }

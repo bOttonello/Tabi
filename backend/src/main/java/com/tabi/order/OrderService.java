@@ -14,6 +14,7 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -123,7 +124,7 @@ public class OrderService {
     @Transactional
     public Map<String, Object> startItem(Long restaurantId, Long userId, Long itemId) {
         LockedItem item = lockItem(restaurantId, itemId);
-        if (item.orderStatus() == OrderStatus.CANCELLED || item.orderStatus() == OrderStatus.COMPLETED) {
+        if (item.orderStatus() != OrderStatus.OPEN && item.orderStatus() != OrderStatus.IN_PROGRESS) {
             throw new ConflictException("El pedido ya no admite cambios en cocina");
         }
         if (item.itemStatus() != OrderItemStatus.PENDING) {
@@ -147,7 +148,7 @@ public class OrderService {
     @Transactional
     public Map<String, Object> completeItem(Long restaurantId, Long userId, Long itemId) {
         LockedItem item = lockItem(restaurantId, itemId);
-        if (item.orderStatus() == OrderStatus.CANCELLED || item.orderStatus() == OrderStatus.COMPLETED) {
+        if (item.orderStatus() != OrderStatus.OPEN && item.orderStatus() != OrderStatus.IN_PROGRESS) {
             throw new ConflictException("El pedido ya no admite cambios en cocina");
         }
         if (item.itemStatus() != OrderItemStatus.IN_PROGRESS) {
@@ -168,6 +169,41 @@ public class OrderService {
         return snapshot(restaurantId);
     }
 
+    @Transactional
+    public Map<String, Object> setPriority(Long restaurantId, Long userId, Long orderId, OrderPriority priority) {
+        if (priority == null) {
+            throw new IllegalArgumentException("Selecciona una prioridad");
+        }
+        LockedOrder order = lockOrder(restaurantId, orderId);
+        if (order.status() != OrderStatus.OPEN && order.status() != OrderStatus.IN_PROGRESS) {
+            throw new ConflictException("Solo se puede priorizar un pedido pendiente o en preparacion");
+        }
+        jdbc.update("""
+                UPDATE restaurant_orders
+                SET priority = :priority, priority_updated_by = :userId, priority_updated_at = CURRENT_TIMESTAMP
+                WHERE id = :orderId AND restaurant_id = :restaurantId
+                """, new MapSqlParameterSource()
+                .addValue("priority", priority.name()).addValue("userId", userId)
+                .addValue("orderId", orderId).addValue("restaurantId", restaurantId));
+        return snapshot(restaurantId);
+    }
+
+    @Transactional
+    public Map<String, Object> confirmDelivery(Long restaurantId, Long userId, Long orderId) {
+        LockedOrder order = lockOrder(restaurantId, orderId);
+        if (order.status() != OrderStatus.READY) {
+            throw new ConflictException("Solo se puede confirmar un pedido listo y sin entregar");
+        }
+        // The order lock prevents two tablets from confirming the same delivery.
+        jdbc.update("""
+                UPDATE restaurant_orders
+                SET status = 'COMPLETED', delivered_by = :userId, delivered_at = CURRENT_TIMESTAMP
+                WHERE id = :orderId AND restaurant_id = :restaurantId
+                """, new MapSqlParameterSource().addValue("userId", userId)
+                .addValue("orderId", orderId).addValue("restaurantId", restaurantId));
+        return snapshot(restaurantId);
+    }
+
     public Map<String, Object> snapshot(Long restaurantId) {
         LocalDate serviceDate = currentServiceDate(restaurantId);
         MapSqlParameterSource parameters = new MapSqlParameterSource()
@@ -177,10 +213,10 @@ public class OrderService {
         List<OrderRow> orders = jdbc.query(
                 """
                 SELECT id, daily_number, label, order_type, customer_name, table_number, notes,
-                       status, created_at, updated_at, completed_at, cancelled_at
+                       status, priority, created_at, updated_at, completed_at, cancelled_at, delivered_at
                 FROM restaurant_orders
                 WHERE restaurant_id = :restaurantId
-                  AND (service_date = :serviceDate OR status IN ('OPEN', 'IN_PROGRESS'))
+                  AND (service_date = :serviceDate OR status IN ('OPEN', 'IN_PROGRESS', 'READY'))
                 ORDER BY created_at, id
                 """,
                 parameters,
@@ -193,10 +229,12 @@ public class OrderService {
                         rs.getString("table_number"),
                         rs.getString("notes"),
                         OrderStatus.valueOf(rs.getString("status")),
+                        rs.getString("priority"),
                         rs.getTimestamp("created_at").toInstant().toString(),
                         timestamp(rs.getTimestamp("updated_at")),
                         timestamp(rs.getTimestamp("completed_at")),
-                        timestamp(rs.getTimestamp("cancelled_at"))
+                        timestamp(rs.getTimestamp("cancelled_at")),
+                        timestamp(rs.getTimestamp("delivered_at"))
                 )
         );
 
@@ -207,7 +245,7 @@ public class OrderService {
                 FROM order_items oi
                 JOIN restaurant_orders o ON o.id = oi.order_id
                 WHERE o.restaurant_id = :restaurantId
-                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS'))
+                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS', 'READY'))
                 ORDER BY o.created_at, oi.display_order, oi.id
                 """,
                 parameters,
@@ -232,7 +270,7 @@ public class OrderService {
                 JOIN order_items oi ON oi.id = oii.order_item_id
                 JOIN restaurant_orders o ON o.id = oi.order_id
                 WHERE o.restaurant_id = :restaurantId
-                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS'))
+                  AND (o.service_date = :serviceDate OR o.status IN ('OPEN', 'IN_PROGRESS', 'READY'))
                 ORDER BY oii.display_order, oii.id
                 """,
                 parameters,
@@ -260,7 +298,7 @@ public class OrderService {
         List<Map<String, Object>> orderMaps = orders.stream()
                 .map(order -> order.toMap(itemsByOrder.getOrDefault(order.id(), List.of())))
                 .toList();
-        return Map.of("orders", orderMaps);
+        return Map.of("orders", orderMaps, "serverTime", Instant.now().toString(), "serviceDate", serviceDate.toString());
     }
 
     private ValidatedOrder validate(SaveOrderRequest request) {
@@ -349,11 +387,11 @@ public class OrderService {
                 .orElseThrow(() -> new ResourceNotFoundException("El plato no existe"));
 
         LockedOrder order = lockOrder(restaurantId, orderId);
-        OrderItemStatus itemStatus = jdbc.queryForObject(
+        OrderItemStatus itemStatus = jdbc.query(
                 "SELECT status FROM order_items WHERE id = :itemId FOR UPDATE",
                 new MapSqlParameterSource("itemId", itemId),
                 (rs, rowNum) -> OrderItemStatus.valueOf(rs.getString("status"))
-        );
+        ).stream().findFirst().orElseThrow(() -> new ResourceNotFoundException("El plato ya no existe"));
         return new LockedItem(orderId, order.status(), itemStatus);
     }
 
@@ -368,7 +406,7 @@ public class OrderService {
             jdbc.update(
                     """
                     UPDATE restaurant_orders
-                    SET status = 'COMPLETED', completed_by = :userId, completed_at = CURRENT_TIMESTAMP
+                    SET status = 'READY', completed_by = :userId, completed_at = CURRENT_TIMESTAMP
                     WHERE id = :orderId
                     """,
                     new MapSqlParameterSource().addValue("userId", userId).addValue("orderId", orderId)
@@ -637,10 +675,12 @@ public class OrderService {
             String tableNumber,
             String notes,
             OrderStatus status,
+            String priority,
             String createdAt,
             String updatedAt,
             String completedAt,
-            String cancelledAt
+            String cancelledAt,
+            String deliveredAt
     ) {
         Map<String, Object> toMap(List<Map<String, Object>> items) {
             Map<String, Object> map = new LinkedHashMap<>();
@@ -652,6 +692,8 @@ public class OrderService {
             map.put("tableNumber", tableNumber);
             map.put("notes", notes);
             map.put("status", status.name());
+            map.put("priority", priority);
+            map.put("deliveredAt", deliveredAt);
             map.put("editable", status == OrderStatus.OPEN);
             map.put("cancellable", status == OrderStatus.OPEN);
             map.put("createdAt", createdAt);

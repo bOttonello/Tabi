@@ -44,6 +44,11 @@ public class RealtimeHub {
         broadcast(restaurantId, "notification", Map.of("kind", "order-updated"), role -> role == UserRole.COOK);
     }
 
+    public void broadcastReadyOrder(Long restaurantId, Object orderId, Object label) {
+        broadcast(restaurantId, "notification", Map.of("kind", "order-ready", "orderId", orderId, "label", label),
+                role -> role == UserRole.WAITER);
+    }
+
     // Heartbeats release disconnected tablets even when no orders are moving.
     @Scheduled(fixedRate = 20_000)
     public void heartbeat() {

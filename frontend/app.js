@@ -18,13 +18,67 @@
   const statusLabels = {
     OPEN: "Pendiente",
     IN_PROGRESS: "En preparacion",
-    COMPLETED: "Finalizado",
+    READY: "Listo para retirar",
+    COMPLETED: "Cerrado",
     CANCELLED: "Cancelado",
     PENDING: "Pendiente",
   };
 
   function statusLabel(status) {
     return statusLabels[status] || status;
+  }
+
+  function duration(seconds) {
+    if (seconds == null || !Number.isFinite(seconds)) return "Sin datos";
+    const total = Math.max(0, Math.floor(seconds));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  }
+
+  function elapsed(from, to) {
+    return from ? (new Date(to).getTime() - new Date(from).getTime()) / 1000 : null;
+  }
+
+  function useNow(serverTime) {
+    const offset = useMemo(() => serverTime ? new Date(serverTime).getTime() - Date.now() : 0, [serverTime]);
+    const [now, setNow] = useState(Date.now());
+    useEffect(() => {
+      setNow(Date.now());
+      const timer = window.setInterval(() => setNow(Date.now()), 1000);
+      return () => window.clearInterval(timer);
+    }, []);
+    return now + offset;
+  }
+
+  function useNotificationSound(notificationTick, setToast) {
+    const audioRef = useRef(null);
+    const [enabled, setEnabled] = useState(false);
+    function beep() {
+      const ctx = audioRef.current;
+      if (!ctx || ctx.state !== "running") return;
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.frequency.setValueAtTime(880, ctx.currentTime);
+      oscillator.frequency.setValueAtTime(660, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.15, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.32);
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      oscillator.start();
+      oscillator.stop(ctx.currentTime + 0.34);
+    }
+    useEffect(() => { if (notificationTick > 0) beep(); }, [notificationTick]);
+    useEffect(() => () => { audioRef.current?.close().catch(() => {}); }, []);
+    async function enable() {
+      try {
+        audioRef.current = audioRef.current || new (window.AudioContext || window.webkitAudioContext)();
+        await audioRef.current.resume();
+        setEnabled(audioRef.current.state === "running");
+        beep();
+      } catch (error) {
+        setToast("No se pudo activar el sonido. Los avisos visuales siguen disponibles.");
+      }
+    }
+    return { enabled, enable };
   }
 
   async function ensureCsrf(force = false) {
@@ -74,6 +128,9 @@
     const [orders, setOrders] = useState(emptyOrders);
     const [toast, setToast] = useState("");
     const [notificationTick, setNotificationTick] = useState(0);
+    const [connected, setConnected] = useState(false);
+    const [managerView, setManagerView] = useState("menu");
+    const refreshRef = useRef(() => {});
 
     useEffect(() => {
       async function restoreSession() {
@@ -94,19 +151,44 @@
 
     useEffect(() => {
       if (!session) return;
-      Promise.all([refreshMenu(), refreshOrders()]).catch((error) => {
-        if (error.status === 401) {
-          setSession(null);
-          return;
+      let disposed = false;
+      let refreshVersion = 0;
+      async function refresh() {
+        const version = ++refreshVersion;
+        try {
+          const [nextMenu, nextOrders] = await Promise.all([api("/api/menu"), api("/api/orders")]);
+          if (!disposed && version === refreshVersion) {
+            setMenu(nextMenu);
+            setOrders(nextOrders);
+          }
+        } catch (error) {
+          if (disposed) return;
+          if (error.status === 401) setSession(null);
+          else setToast(error.message);
         }
-        setToast(error.message);
-      });
-
+      }
+      refreshRef.current = refresh;
+      refresh();
       const events = new EventSource("/api/events");
-      events.addEventListener("menu", (event) => setMenu(JSON.parse(event.data)));
-      events.addEventListener("orders", (event) => setOrders(JSON.parse(event.data)));
-      events.addEventListener("notification", () => setNotificationTick((tick) => tick + 1));
-      return () => events.close();
+      // Re-read after reconnecting: SSE notifications missed offline are not replayed.
+      events.addEventListener("connected", () => { setConnected(true); refresh(); });
+      events.addEventListener("error", () => setConnected(false));
+      events.addEventListener("menu", refresh);
+      events.addEventListener("orders", refresh);
+      events.addEventListener("notification", (event) => {
+        const notification = JSON.parse(event.data);
+        setNotificationTick((tick) => tick + 1);
+        if (notification.kind === "order-ready") setToast(`${notification.label}: listo para retirar`);
+      });
+      const timer = window.setInterval(refresh, 30000);
+      window.addEventListener("focus", refresh);
+      return () => {
+        disposed = true;
+        refreshRef.current = () => {};
+        events.close();
+        window.clearInterval(timer);
+        window.removeEventListener("focus", refresh);
+      };
     }, [session]);
 
     useEffect(() => {
@@ -115,16 +197,13 @@
       return () => window.clearTimeout(id);
     }, [toast]);
 
-    async function refreshMenu() {
-      setMenu(await api("/api/menu"));
-    }
-
-    async function refreshOrders() {
-      setOrders(await api("/api/orders"));
-    }
-
     function saveSession(nextSession) {
       setSession(nextSession);
+    }
+
+    function dataChanged() {
+      // Mutation responses may arrive out of order when several tablets are active.
+      refreshRef.current();
     }
 
     async function logout() {
@@ -135,6 +214,8 @@
         setSession(null);
         setMenu(emptyMenu);
         setOrders(emptyOrders);
+        setNotificationTick(0);
+        setConnected(false);
       }
     }
 
@@ -154,13 +235,18 @@
       "div",
       { className: "app-shell" },
       h(Topbar, { session, onLogout: logout }),
-      session.role === "MANAGER" &&
-        h(ManagerDashboard, { menu, onMenuChanged: setMenu, setToast }),
+      !connected && h("div", { className: "connection-banner", role: "status" }, "Reconectando avisos en vivo. Los datos se consultan cada 30 segundos."),
+      session.role === "MANAGER" && h("nav", { className: "dashboard-tabs", "aria-label": "Panel del gerente" },
+        h("button", { className: managerView === "menu" ? "primary-btn" : "secondary-btn", onClick: () => setManagerView("menu") }, "Menu"),
+        h("button", { className: managerView === "metrics" ? "primary-btn" : "secondary-btn", onClick: () => setManagerView("metrics") }, "Metricas")),
+      session.role === "MANAGER" && managerView === "metrics" && h(MetricsDashboard, { orders }),
+      session.role === "MANAGER" && managerView === "menu" &&
+        h(ManagerDashboard, { menu, onMenuChanged: dataChanged, setToast }),
       session.role === "WAITER" &&
-        h(WaiterDashboard, { menu, orders, onOrdersChanged: setOrders, setToast }),
+        h(WaiterDashboard, { menu, orders, notificationTick, onOrdersChanged: dataChanged, setToast }),
       session.role === "COOK" &&
-        h(CookDashboard, { orders, notificationTick, onOrdersChanged: setOrders, setToast }),
-      toast && h("div", { className: "toast" }, toast)
+        h(CookDashboard, { orders, notificationTick, onOrdersChanged: dataChanged, setToast }),
+      toast && h("div", { className: "toast", role: "status" }, toast)
     );
   }
 
@@ -445,7 +531,95 @@
     );
   }
 
-  function WaiterDashboard({ menu, orders, onOrdersChanged, setToast }) {
+  function PriorityControl({ order, onOrdersChanged, setToast }) {
+    const [busy, setBusy] = useState(false);
+    const pending = useRef(false);
+    async function change() {
+      if (pending.current) return;
+      pending.current = true;
+      setBusy(true);
+      try {
+        onOrdersChanged(await api(`/api/orders/${order.id}/priority`, {
+          method: "PATCH", body: { priority: order.priority === "URGENT" ? "NORMAL" : "URGENT" },
+        }));
+        setToast("Prioridad actualizada");
+      } catch (error) { setToast(error.message); }
+      finally { pending.current = false; setBusy(false); }
+    }
+    return h("button", { className: "secondary-btn", disabled: busy, onClick: change },
+      busy ? "Guardando..." : order.priority === "URGENT" ? "Quitar urgencia" : "Marcar urgente");
+  }
+
+  function ReadyOrders({ orders, now, onOrdersChanged, setToast, canConfirm = false }) {
+    const [busyId, setBusyId] = useState(null);
+    const pending = useRef(false);
+    const ready = (orders.orders || []).filter((order) => order.status === "READY")
+      .sort((a, b) => new Date(a.completedAt) - new Date(b.completedAt) || a.id - b.id);
+    async function confirm(order) {
+      if (pending.current) return;
+      pending.current = true;
+      setBusyId(order.id);
+      try {
+        onOrdersChanged(await api(`/api/orders/${order.id}/confirm`, { method: "POST" }));
+        setToast(`${order.label}: entrega confirmada`);
+      } catch (error) { setToast(error.message); }
+      finally { pending.current = false; setBusyId(null); }
+    }
+    return h("section", { className: "ready-queue", "aria-label": "Pedidos listos" },
+      h("h2", { className: "section-title", "aria-live": "polite" }, `Listos para retirar (${ready.length})`),
+      ready.length === 0 && h("p", { className: "muted" }, "Los pedidos apareceran aqui cuando todos sus platos esten listos."),
+      ready.map((order) => h("article", { className: "ready-order", key: order.id },
+        h("div", { className: "row" }, h("strong", null, order.label), h("span", { className: "status status-ready" }, "LISTO")),
+        h("p", null, `Esperando retiro: ${duration(elapsed(order.completedAt, now))}`),
+        h("p", { className: "muted" }, order.items.map((item) => `${item.quantity}x ${item.productName}`).join(" · ")),
+        order.notes && h("p", null, order.notes),
+        canConfirm && h("button", { className: "success-btn", disabled: busyId !== null, onClick: () => confirm(order) },
+          busyId === order.id ? "Confirmando..." : "Confirmar entrega"))));
+  }
+
+  function MetricsDashboard({ orders }) {
+    const [metrics, setMetrics] = useState(null);
+    const [error, setError] = useState("");
+    const [refreshTick, setRefreshTick] = useState(0);
+    useEffect(() => {
+      let disposed = false;
+      api("/api/metrics").then((data) => {
+        if (!disposed) { setMetrics(data); setError(""); }
+      }).catch((err) => { if (!disposed) setError(err.message); });
+      return () => { disposed = true; };
+    }, [orders, refreshTick]);
+    const labels = { OPEN: "Pendientes", IN_PROGRESS: "En preparacion", READY: "Listos", COMPLETED: "Cerrados", CANCELLED: "Cancelados" };
+    const intervals = [
+      ["queueTime", "Espera para iniciar", "Creacion al primer plato iniciado"],
+      ["preparationTime", "Preparacion", "Primer plato iniciado al ultimo listo"],
+      ["readyTime", "Hasta estar listo", "Creacion al ultimo plato listo"],
+      ["pickupTime", "Retiro", "Pedido listo a entrega confirmada"],
+      ["totalTime", "Tiempo total", "Creacion a entrega confirmada"],
+    ];
+    return h("main", { className: "main metrics-dashboard" },
+      h("div", { className: "row" }, h("h1", { className: "section-title" }, "Metricas del servicio"),
+        h("button", { className: "secondary-btn", onClick: () => setRefreshTick((tick) => tick + 1) }, "Actualizar")),
+      error && h("div", { className: "error", role: "alert" }, `${error}. Los datos anteriores pueden estar desactualizados.`),
+      !metrics && !error && h("p", null, "Cargando metricas..."),
+      metrics && h(React.Fragment, null,
+        h("p", { className: "muted" }, `Pedidos creados el ${metrics.serviceDate} · ${metrics.timezone}. Actualizado: ${new Date(metrics.generatedAt).toLocaleTimeString("es-AR")}`),
+        h("div", { className: "metric-grid" },
+          [["Pedidos del dia", metrics.totalOrders], ["Entregas confirmadas", metrics.confirmedOrders],
+            ["Activos (todos los dias)", metrics.activeOrders], ["Por retirar (todos los dias)", metrics.awaitingPickup]]
+            .map(([label, value]) => h("article", { className: "panel metric-card", key: label }, h("span", null, label), h("strong", null, value)))),
+        h("h2", null, "Estado de los pedidos del dia"),
+        h("div", { className: "metric-grid" }, Object.entries(labels).map(([status, label]) =>
+          h("article", { className: "panel metric-card", key: status }, h("span", null, label), h("strong", null, metrics.counts[status])))),
+        metrics.legacyClosedOrders > 0 && h("p", { className: "muted" }, `${metrics.legacyClosedOrders} cerrado(s) historicos sin confirmacion registrada.`),
+        h("h2", null, "Tiempos promedio (min:seg)"),
+        h("div", { className: "metric-grid" }, intervals.map(([key, label, description]) =>
+          h("article", { className: "panel metric-card", key }, h("span", null, label),
+            h("strong", null, duration(metrics[key].seconds)), h("small", null, description),
+            h("small", { className: "muted" }, `${metrics[key].samples} pedido(s) con tiempos registrados`)))),
+        h("p", { className: "muted" }, "Los promedios excluyen cancelados y tiempos no registrados. Los activos incluyen pendientes de dias anteriores.")));
+  }
+
+  function WaiterDashboard({ menu, orders, notificationTick, onOrdersChanged, setToast }) {
     const [type, setType] = useState("INDOOR");
     const [customerName, setCustomerName] = useState("");
     const [tableNumber, setTableNumber] = useState("");
@@ -454,6 +628,10 @@
     const [itemNotes, setItemNotes] = useState({});
     const [editingOrderId, setEditingOrderId] = useState(null);
     const [error, setError] = useState("");
+    const [saving, setSaving] = useState(false);
+    const pending = useRef(false);
+    const now = useNow(orders.serverTime);
+    const sound = useNotificationSound(notificationTick, setToast);
     const categories = menu.categories || [];
 
     const selectedItems = useMemo(() => {
@@ -478,6 +656,9 @@
 
     async function createOrder(event) {
       event.preventDefault();
+      if (pending.current) return;
+      pending.current = true;
+      setSaving(true);
       setError("");
       try {
         const nextOrders = await api(editingOrderId ? `/api/orders/${editingOrderId}` : "/api/orders", {
@@ -499,6 +680,9 @@
         setToast(editingOrderId ? "Pedido actualizado" : "Pedido enviado a cocina");
       } catch (err) {
         setError(err.message);
+      } finally {
+        pending.current = false;
+        setSaving(false);
       }
     }
 
@@ -576,30 +760,33 @@
           error && h("div", { className: "error" }, error),
           h(
             "button",
-            { className: "primary-btn", disabled: selectedItems.length === 0 },
-            editingOrderId ? "Guardar cambios" : "Enviar a cocina"
+            { className: "primary-btn", disabled: saving || selectedItems.length === 0 },
+            saving ? "Guardando..." : editingOrderId ? "Guardar cambios" : "Enviar a cocina"
           ),
-          editingOrderId && h("button", { type: "button", className: "secondary-btn", onClick: resetDraft }, "Descartar edicion")
+          editingOrderId && h("button", { type: "button", className: "secondary-btn", disabled: saving, onClick: resetDraft }, "Descartar edicion")
         ),
-        h("h3", null, "Pedidos recientes"),
+        h("h3", null, "Pedidos activos y ultimos cierres"),
         h(
           "div",
           { className: "recent-list" },
-          [...(orders.orders || [])]
-            .reverse()
-            .slice(0, 8)
+          [...(orders.orders || []).filter((order) => ["OPEN", "IN_PROGRESS"].includes(order.status)),
+            ...(orders.orders || []).filter((order) => ["COMPLETED", "CANCELLED"].includes(order.status)).slice(-8).reverse()]
             .map((order) =>
               h(
                 "div",
                 { className: "recent-item", key: order.id },
                 h("div", { className: "row" }, h("strong", null, order.label), h("span", { className: `status status-${order.status.toLowerCase()}` }, statusLabel(order.status))),
                 order.notes && h("small", null, order.notes),
+                order.deliveredAt && h("small", null, `Entrega confirmada: ${new Date(order.deliveredAt).toLocaleTimeString("es-AR")}`),
+                ["OPEN", "IN_PROGRESS"].includes(order.status) && h(React.Fragment, null,
+                  h("small", null, `${order.priority === "URGENT" ? "URGENTE · " : ""}Transcurrido: ${duration(elapsed(order.createdAt, now))}`),
+                  h(PriorityControl, { order, onOrdersChanged, setToast })),
                 order.editable &&
                   h(
                     "div",
                     { className: "recent-actions" },
-                    h("button", { className: "secondary-btn", onClick: () => editOrder(order) }, "Editar"),
-                    h("button", { className: "danger-outline-btn", onClick: () => cancelOrder(order) }, "Cancelar")
+                    h("button", { className: "secondary-btn", disabled: saving, onClick: () => editOrder(order) }, "Editar"),
+                    h("button", { className: "danger-outline-btn", disabled: saving, onClick: () => cancelOrder(order) }, "Cancelar")
                   )
               )
             )
@@ -608,6 +795,8 @@
       h(
         "main",
         { className: "main" },
+        h("div", { className: "notification-toolbar" }, h("button", { className: "secondary-btn", onClick: sound.enable }, sound.enabled ? "Sonido activo" : "Activar sonido de listo")),
+        h(ReadyOrders, { orders, now, onOrdersChanged, setToast, canConfirm: true }),
         h(
           "div",
           { className: "waiter-grid" },
@@ -674,14 +863,17 @@
 
   function CookDashboard({ orders, notificationTick, onOrdersChanged, setToast }) {
     const [currentItemId, setCurrentItemId] = useState(null);
-    const [soundEnabled, setSoundEnabled] = useState(false);
+    const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
-    const audioRef = useRef(null);
-    const soundEnabledRef = useRef(false);
+    const pending = useRef(false);
+    const now = useNow(orders.serverTime);
+    const sound = useNotificationSound(notificationTick, setToast);
     const swipeStartRef = useRef(null);
 
     const openOrders = useMemo(
-      () => (orders.orders || []).filter((order) => ["OPEN", "IN_PROGRESS"].includes(order.status)),
+      () => (orders.orders || []).filter((order) => ["OPEN", "IN_PROGRESS"].includes(order.status))
+        .sort((a, b) => Number(b.priority === "URGENT") - Number(a.priority === "URGENT")
+          || new Date(a.createdAt) - new Date(b.createdAt) || a.id - b.id),
       [orders]
     );
     const cards = useMemo(
@@ -702,37 +894,6 @@
       }
     }, [cards, currentItemId]);
 
-    useEffect(() => {
-      if (notificationTick > 0) {
-        beep();
-      }
-    }, [notificationTick]);
-
-    async function enableSound() {
-      audioRef.current = audioRef.current || new (window.AudioContext || window.webkitAudioContext)();
-      await audioRef.current.resume();
-      soundEnabledRef.current = true;
-      setSoundEnabled(true);
-      beep();
-    }
-
-    function beep() {
-      const ctx = audioRef.current;
-      if (!ctx || !soundEnabledRef.current) return;
-      const oscillator = ctx.createOscillator();
-      const gain = ctx.createGain();
-      oscillator.type = "square";
-      oscillator.frequency.setValueAtTime(880, ctx.currentTime);
-      oscillator.frequency.setValueAtTime(660, ctx.currentTime + 0.12);
-      gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.32);
-      oscillator.connect(gain);
-      gain.connect(ctx.destination);
-      oscillator.start();
-      oscillator.stop(ctx.currentTime + 0.34);
-    }
-
     function move(delta) {
       if (cards.length === 0) return;
       const nextIndex = Math.min(cards.length - 1, Math.max(0, currentIndex + delta));
@@ -745,7 +906,9 @@
     }
 
     async function advanceCurrentItem() {
-      if (!current) return;
+      if (!current || pending.current) return;
+      pending.current = true;
+      setBusy(true);
       setError("");
       try {
         const action = current.item.status === "PENDING" ? "start" : "complete";
@@ -753,9 +916,13 @@
         const nextOrders = await api(`/api/orders/items/${current.item.id}/${action}`, { method: "POST" });
         onOrdersChanged(nextOrders);
         if (action === "complete") setCurrentItemId(nextItemId);
-        setToast(action === "start" ? "Preparacion iniciada" : "Plato finalizado");
+        const ready = nextOrders.orders.find((order) => order.id === current.order.id)?.status === "READY";
+        setToast(ready ? "Pedido listo. Mesero avisado." : action === "start" ? "Preparacion iniciada" : "Plato listo");
       } catch (err) {
         setError(err.message);
+      } finally {
+        pending.current = false;
+        setBusy(false);
       }
     }
 
@@ -778,6 +945,7 @@
         "aside",
         { className: "sidebar" },
         h("h2", { className: "section-title" }, "Pedidos"),
+        h("p", { className: "muted" }, "Urgentes primero; luego por antiguedad. Tiempos en min:seg."),
         h(
           "div",
           { className: "order-list" },
@@ -791,20 +959,23 @@
                 onClick: () => goToOrder(order.id),
               },
               h("strong", null, order.label),
+              order.priority === "URGENT" && h("span", { className: "priority-badge" }, "URGENTE"),
+              h("small", { className: "elapsed-time" }, `Transcurrido: ${duration(elapsed(order.createdAt, now))}`),
               h("small", null, `${order.items.filter((item) => ["PENDING", "IN_PROGRESS"].includes(item.status)).length} plato(s) activos`),
               h("span", { className: `status status-${order.status.toLowerCase()}` }, statusLabel(order.status))
             )
           )
-        )
+        ),
+        h(ReadyOrders, { orders, now, setToast })
       ),
       h(
         "main",
-        { className: "main kitchen-main" },
+        { className: "main kitchen-main" + (error ? " has-error" : "") },
         h(
           "div",
           { className: "kitchen-toolbar" },
           h("div", null, h("h2", { className: "section-title" }, "Cocina"), h("span", { className: "muted" }, `${cards.length} plato(s) pendientes`)),
-          h("button", { className: "secondary-btn", onClick: enableSound }, soundEnabled ? "Sonido activo" : "Activar sonido")
+          h("button", { className: "secondary-btn", onClick: sound.enable }, sound.enabled ? "Sonido activo" : "Activar sonido")
         ),
         error && h("div", { className: "error" }, error),
         current
@@ -825,6 +996,12 @@
                 "div",
                 { className: "cook-card-body" },
                 h("span", { className: `status status-${current.item.status.toLowerCase()}` }, statusLabel(current.item.status)),
+                h("div", { className: "kitchen-timers" },
+                  current.order.priority === "URGENT" && h("strong", { className: "priority-badge" }, "URGENTE"),
+                  h("span", null, `Pedido: ${duration(elapsed(current.order.createdAt, now))}`),
+                  h("span", null, `Espera del plato: ${duration(elapsed(current.order.createdAt, current.item.startedAt || now))}`),
+                  current.item.startedAt && h("span", null, `Preparacion: ${duration(elapsed(current.item.startedAt, now))}`)),
+                h(PriorityControl, { order: current.order, onOrdersChanged, setToast }),
                 h("h1", { className: "dish-title" }, current.item.productName),
                 h("p", { className: "dish-qty" }, `Cantidad Platos: ${current.item.quantity}`),
                 current.order.notes &&
@@ -849,8 +1026,8 @@
                 h("button", { className: "arrow-btn", onClick: () => move(-1), title: "Anterior" }, "<"),
                 h(
                   "button",
-                  { className: current.item.status === "PENDING" ? "primary-btn" : "success-btn", onClick: advanceCurrentItem },
-                  current.item.status === "PENDING" ? "Iniciar preparacion" : "Marcar plato listo"
+                  { className: current.item.status === "PENDING" ? "primary-btn" : "success-btn", disabled: busy, onClick: advanceCurrentItem },
+                  busy ? "Guardando..." : current.item.status === "PENDING" ? "Iniciar preparacion" : "Marcar plato listo"
                 ),
                 h("button", { className: "arrow-btn", onClick: () => move(1), title: "Siguiente" }, ">")
               )

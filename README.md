@@ -7,8 +7,31 @@ Tabi centraliza la operacion entre gerente, meseros y cocina. El backend usa Spr
 - El gerente administra categorias, productos, recetas y disponibilidad. Un producto agotado sigue visible pero no puede agregarse a pedidos nuevos.
 - El mesero crea pedidos indoor con mesa o take away con nombre de retiro. Puede registrar observaciones generales y por plato.
 - Un pedido se puede editar o cancelar mientras todos sus platos esten pendientes. Cuando cocina inicia uno, el pedido queda bloqueado.
-- Cocina mueve cada plato de `PENDING` a `IN_PROGRESS` y luego a `COMPLETED`. El pedido se completa automaticamente cuando todos sus platos estan listos.
+- Cocina mueve cada plato de `PENDING` a `IN_PROGRESS` y luego a `COMPLETED`. Cuando todos estan listos, el pedido pasa a `READY` y avisa al mesero.
+- El mesero confirma la entrega desde "Listos para retirar". Solo entonces el pedido pasa a `COMPLETED`; se registran usuario y hora de confirmacion. Los pedidos listos siguen visibles aunque cambie el dia.
+- Mesero y cocina pueden marcar pedidos pendientes o en preparacion como urgentes. Cocina ordena primero los urgentes y luego por antiguedad, sin interrumpir el plato seleccionado.
+- Cocina muestra tiempo total del pedido, espera del plato y preparacion en minutos y segundos. Los tiempos se calculan con marcas persistidas y la hora del servidor.
+- El gerente dispone de un tablero de metricas del servicio junto a la administracion del menu.
 - Los cambios de menu, pedidos y estados se distribuyen en tiempo real a las sesiones del restaurante.
+
+## Avisos y confirmacion
+
+El aviso "listo" es visual y permanece en la lista de retiro hasta la confirmacion. El boton "Activar sonido" habilita ademas el aviso sonoro en cada tablet; el navegador requiere esta interaccion antes de reproducir audio. Cocina tambien ve los pedidos pendientes de retiro.
+
+La conexion en vivo se recupera automaticamente y vuelve a consultar el estado al reconectarse o recuperar el foco. Una consulta cada 30 segundos recupera cambios perdidos y actualiza el dia de servicio. Los botones de envio y avance se bloquean durante la solicitud; el servidor bloquea el pedido para impedir confirmaciones duplicadas y transiciones incompatibles.
+
+## Metricas del servicio
+
+El tablero del gerente y `GET /api/metrics` muestran:
+
+- Cantidad y estados de los pedidos creados en la fecha local del restaurante, incluidas cancelaciones.
+- Entregas confirmadas de esos pedidos y cierres historicos sin confirmacion registrada.
+- Pedidos activos y listos para retirar de cualquier fecha, para visibilizar pendientes anteriores.
+- Promedios de espera para iniciar, preparacion, creacion hasta listo, retiro y tiempo total hasta entrega. Cada promedio informa su cantidad de muestras; sin muestras muestra "Sin datos".
+
+Los tiempos son por pedido: preparacion va desde el primer plato iniciado hasta el ultimo listo. Se excluyen cancelados e intervalos ausentes o negativos. Una entrega de un pedido del dia anterior sigue perteneciendo a su fecha de creacion.
+
+La migracion `V3__kitchen_delivery.sql` conserva los pedidos historicos cerrados sin inventar una entrega. `completed_at` y `completed_by` siguen registrando la finalizacion de cocina; `delivered_at` y `delivered_by` registran la confirmacion del mesero. La prioridad tiene usuario y fecha de ultima modificacion.
 
 ## Ejecutar para desarrollo
 
@@ -70,4 +93,12 @@ La contrasena inicial es `1234` y se puede cambiar con `TABI_BOOTSTRAP_PASSWORD`
 mvn test
 ```
 
-Las pruebas cubren login, hash de contrasena, sesiones persistidas, CSRF, autorizacion por rol, receta historica, productos agotados y las transiciones de estado de pedidos y platos.
+Las pruebas cubren login, hash de contrasena, sesiones persistidas, CSRF, autorizacion por rol, receta historica, productos agotados, prioridades, preparacion parcial, confirmacion de entrega, pedidos del dia anterior, aislamiento por restaurante y calculo de metricas. Tambien verifican la migracion desde V2 y dos tablets finalizando platos o confirmando entregas simultaneamente.
+
+Para revisar la sintaxis del frontend:
+
+```powershell
+node --check frontend/app.js
+```
+
+Validacion de esta actualizacion: 17 pruebas automatizadas aprobadas sobre H2 y sintaxis JavaScript verificada. Queda pendiente la revision visual y sonora en tablets, porque el navegador integrado no estuvo disponible, y ejecutar la suite contra PostgreSQL real.
